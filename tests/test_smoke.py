@@ -24,8 +24,8 @@ def test_device_is_known():
 
 
 def test_pitch_dimensions_in_metres():
-    assert pitch.PITCH_LENGTH_M == pytest.approx(120.0)
-    assert pitch.PITCH_WIDTH_M == pytest.approx(70.0)
+    assert pitch.PITCH_LENGTH_M == pytest.approx(105.0)
+    assert pitch.PITCH_WIDTH_M == pytest.approx(68.0)
 
 
 def test_vertices_shape_and_bounds():

@@ -48,7 +48,7 @@ def test_draw_offside_line_paints_projected_point():
 
 
 def test_draw_offside_line_fully_outside_returns_copy():
-    x = 200.0  # far beyond the 120 m pitch length
+    x = 200.0  # far beyond the 105 m pitch length
     pts = pitch_to_image(H, np.array([[x, 0.0], [x, PITCH_WIDTH_M]]))
     # Confirm both projected endpoints are off-image so the "equal" is meaningful.
     for p in pts:

@@ -112,8 +112,8 @@ def test_infer_direction_outfield_mean_left():
 
 
 def test_infer_direction_outfield_mean_halfway_falls_to_minus():
-    # Mean exactly at the halfway line (60) -> strict > fails -> -1.
-    outfield = np.array([[60.0, 35.0], [60.0, 40.0]])
+    # Mean exactly at the halfway line -> strict > fails -> -1.
+    outfield = np.array([[PITCH_LENGTH_M / 2, 35.0], [PITCH_LENGTH_M / 2, 40.0]])
     d, basis = teams.infer_attack_direction(outfield, None, PITCH_LENGTH_M)
     assert d == -1
     assert basis == "defending_team_mean_x"

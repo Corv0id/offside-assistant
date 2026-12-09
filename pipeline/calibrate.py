@@ -38,7 +38,7 @@ __all__ = [
 # --- calibration thresholds (provisional; define all of them now) ----------
 KP_CONF_THRESHOLD = 0.5
 MIN_POINTS = 4
-RANSAC_THRESH_PX = 5.0
+RANSAC_THRESH_PX = 10.0
 MIN_SPREAD_RATIO = 0.05
 MIN_HULL_AREA_FRAC = 0.01
 MAX_NORM_COND = 1e7

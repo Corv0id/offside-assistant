@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from pipeline.calibrate import SMOOTH_ALPHA, HomographySmoother, _SMOOTH_GRID_M
+from pipeline.pitch import PITCH_LENGTH_M, PITCH_WIDTH_M
 from pipeline.project import pitch_to_image
 
 # Two synthetic pitch->image homographies (H[2,2] == 1): H_B is H_A with the
@@ -34,9 +35,9 @@ def test_grid_shape_and_extent():
     assert GRID.shape == (15, 2)
     assert GRID.dtype == np.float64
     assert GRID[:, 0].min() == pytest.approx(0.0)
-    assert GRID[:, 0].max() == pytest.approx(120.0)
+    assert GRID[:, 0].max() == pytest.approx(PITCH_LENGTH_M)
     assert GRID[:, 1].min() == pytest.approx(0.0)
-    assert GRID[:, 1].max() == pytest.approx(70.0)
+    assert GRID[:, 1].max() == pytest.approx(PITCH_WIDTH_M)
 
 
 def test_first_update_returns_input():

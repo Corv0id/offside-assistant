@@ -36,7 +36,11 @@ written report, CoreML export, a 30–50 situation labeled set, formal ablations
   - `eval/situations.json`: 5–6 demo situations. `models/`, `data/`, `out/` are gitignored.
   - `tests/`: one test file per module; synthetic data unless marked `@pytest.mark.slow`.
 - Pitch frame (metres everywhere; convert to cm/px **only in render.py**): from
-  `SoccerPitchConfiguration` (which is in cm) divided by 100. Origin at a corner, x runs along the length
+  `SoccerPitchConfiguration` (which is in cm) divided by 100. **T10 finding:** the library default (120x70 m, 20.15 m deep
+  penalty area) is not to scale, so RANSAC rejected about half the real keypoints. `pitch.CONFIG` is therefore built with
+  real markings on a 105x68 m pitch (penalty area 16.5x40.32, goal area 5.5x18.32, spot 11, circle 9.15). The vertex order is
+  unchanged. On the samples, the least-squares residual is 2x lower than with the default. Pitch length varies by stadium
+  (100–110 m), so points extrapolated far from the keypoints (e.g. the halfway line seen from a box view) can be 15–20 px off. Origin at a corner, x runs along the length
   `[0, PITCH_LENGTH_M]`, y runs along the width `[0, PITCH_WIDTH_M]`, and the goal lines are x=0 and
   x=PITCH_LENGTH_M. `pipeline/pitch.py` exports `PITCH_LENGTH_M`, `PITCH_WIDTH_M`, `VERTICES_M` (32,2) (same
   order as the keypoint model output), and `CONFIG` (the original SoccerPitchConfiguration).
@@ -45,7 +49,7 @@ written report, CoreML export, a 30–50 situation labeled set, formal ablations
   (YOLO pose, single class `football_pitch`, kpt_shape [32,3]; keypoint i ↔ `VERTICES_M[i]`, i.e.
   SoccerPitchConfiguration vertex order, whose labels run 01..13,15..18,20..32,14,19). Use `result.keypoints.xy[0]`
   and `.conf[0]`. Sample frames: `data/samples/sample_0{0..5}.jpg` (1920x1080, pitch dataset test split).
-  `SoccerPitchConfiguration` is 12000x7000 cm, so the pitch is **120 m x 70 m** (not 105x68). Pytest has `pythonpath=["."]`.
+  Pytest has `pythonpath=["."]`.
 - Homography convention: fit **pitch→image** (`H_p2i`) with `cv2.findHomography(pitch_pts, img_pts, cv2.RANSAC,
   RANSAC_THRESH_PX)` so the RANSAC threshold and reprojection error are in pixels. `H_i2p = inv(H_p2i)`. Both are
   normalised so `H[2,2] == 1`. Projection uses `cv2.perspectiveTransform`. Deliberate deviation:
@@ -88,10 +92,15 @@ written report, CoreML export, a 30–50 situation labeled set, formal ablations
 - Ground point is swappable: `project.GROUND_POINTS = {"bottom_center": fn, "centroid": fn}`, where each
   `fn(boxes (N,4)) -> (N,2)`. Default is `"bottom_center"`, and every pipeline entry point takes
   `ground_point: str = "bottom_center"`.
-- Calibration constants (module-level in calibrate.py; the values are provisional and get tuned in T10):
-  `KP_CONF_THRESHOLD=0.5, MIN_POINTS=4, RANSAC_THRESH_PX=5.0, MIN_SPREAD_RATIO=0.05, MIN_HULL_AREA_FRAC=0.01,
+- Calibration constants (module-level in calibrate.py; tuned in T10 on the 6 samples):
+  `KP_CONF_THRESHOLD=0.5, MIN_POINTS=4, RANSAC_THRESH_PX=10.0 (5 px kept only ~55% of keypoints; 10 px keeps ~80% at
+  ~2.8 px reproj), MIN_SPREAD_RATIO=0.05, MIN_HULL_AREA_FRAC=0.01,
   MAX_NORM_COND=1e7, MAX_REPROJ_PX=8.0, HIST_CORR_CUT=0.5, REPROJ_SPIKE_FACTOR=3.0, REPROJ_SPIKE_MIN_PX=10.0,
   SMOOTH_ALPHA=0.6`.
+- Detectors (T10, settled): `PlayerDetector().detect(frame) -> FrameDetections` (conf 0.3, imgsz 1280) and
+  `PitchKeypointDetector().detect(frame) -> Keypoints` (most confident pitch instance, raw keypoint conf, all-zero conf when no
+  pitch is found). Both take about 90 ms per frame on MPS. `scripts/inspect_calibration.py [frames|--video clip --every N]`
+  writes overlays to out/calibration/ and prints the metric behind each threshold.
 - Calibrator (T8, settled): `_fit_and_check` runs select → few_points → geometry flags → RANSAC fit → ill_conditioned
   (normalized cond) → high_reproj, and any flag means the fit failed. `calibrate_single(frame, kps)` returns OK/FAILED only
   (no smoothing, so it suits the kick frame and the T15 perturbations). `Calibrator.calibrate` checks for a cut on every frame;
@@ -135,7 +144,7 @@ written report, CoreML export, a 30–50 situation labeled set, formal ablations
 | T7 | Temporal smoothing | calibrate.py: `HomographySmoother(alpha=SMOOTH_ALPHA)` with `.update(H_p2i) -> H_p2i` and `.reset()`; smooths the image positions of a fixed 5x3 grid of pitch points by EMA, then refits H from the grid; tests: constant H passes through unchanged, a step converges, reset drops history | pipeline/calibrate.py, tests/test_calibrate_smooth.py | T4 | `uv run pytest tests/test_calibrate_smooth.py` | worker | done |
 | T8 | Calibrator orchestrator | Stateful `Calibrator.calibrate(frame, keypoints) -> Calibration`: select → min-points → fit → geometry/cond/reproj checks → cut → smoothing (reset on cut, never across one); on failure reuse last good H with status REUSED and flags, or FAILED with no history; also stateless `calibrate_single(frame, keypoints)` for single-frame and perturbation use. Synthetic sequence tests covering every flag | pipeline/calibrate.py, tests/test_calibrator.py | T5, T6, T7 | `uv run pytest tests/test_calibrator.py` | claude | done |
 | T9 | Calibration overlay | render.py: `draw_calibration_overlay(frame, calib) -> image` projects all pitch edges (CONFIG.edges) through H_p2i and draws a status banner (green OK, amber REUSED, red FAILED) listing the flags and reproj px. Lets a bad homography be seen at once | pipeline/render.py, tests/test_render_overlay.py | T2, T8 | `uv run pytest tests/test_render_overlay.py` | worker | done |
-| T10 | Model wrappers + visual check | detect.py: `PlayerDetector.detect(frame) -> FrameDetections`, `PitchKeypointDetector.detect(frame) -> Keypoints` on get_device(); scripts/inspect_calibration.py writes overlays for sample frames to out/; tune calibration constants on the samples | pipeline/detect.py, scripts/inspect_calibration.py, tests/test_detect.py | T1, T9 | `uv run pytest -m slow tests/test_detect.py` | claude | in-progress |
+| T10 | Model wrappers + visual check | detect.py: `PlayerDetector.detect(frame) -> FrameDetections`, `PitchKeypointDetector.detect(frame) -> Keypoints` on get_device(); scripts/inspect_calibration.py writes overlays for sample frames to out/; tune calibration constants on the samples | pipeline/detect.py, scripts/inspect_calibration.py, tests/test_detect.py | T1, T9 | `uv run pytest -m slow tests/test_detect.py` | claude | done |
 | T11 | Offside law logic | offside.py `decide_offside` exactly per the rules in the notes; exhaustive synthetic tests: both attack directions, keeper not deepest, ball line stricter than defender line, level = onside, own half, halfway line, restarts, M<2, missing ball, tolerance band | pipeline/offside.py, tests/test_offside.py | T1 | `uv run pytest tests/test_offside.py` | worker | done |
 | T12 | GK + attack direction (pure) | teams.py: `assign_goalkeepers(gk_xy, outfield_xy, outfield_team) -> (G,) team ids` (nearest team centroid) and `infer_attack_direction(def_outfield_xy, def_gk_xy or None, pitch_length) -> (dir:int, basis:str)` (defending GK side if present, else defending team mean x); synthetic tests | pipeline/teams.py, tests/test_teams.py | T1 | `uv run pytest tests/test_teams.py` | worker | done |
 | T13 | Team classification | teams.py: wrap sports TeamClassifier (fit on player crops sampled across the clip, MPS for SigLIP, CPU for UMAP/KMeans), `split_teams(frame, detections) -> team ids`; referees excluded | pipeline/teams.py, tests/test_teams_classifier.py | T10, T12 | `uv run pytest -m slow tests/test_teams_classifier.py` | claude | todo |
@@ -163,3 +172,4 @@ Status values: todo / in-progress / done / blocked
 - 2026-12-09 T12 done (worker): assign_goalkeepers (nearest centroid; weak when both teams crowd one box, the UI direction override covers it), infer_attack_direction; 13 tests
 - 2026-12-10 T14 done (worker): draw_offside_line (clipped), render_topdown via sports annotators (m->cm here only); 6 tests
 - 2026-12-10 T9 done (worker): draw_calibration_overlay: magenta pitch edges, inlier/outlier keypoints, status banner; 6 tests
+- 2026-12-10 T10 done (claude): detectors + inspect script; fixed pitch geometry to real 105x68 markings (library default not to scale); RANSAC 5→10 px, KP_SIGMA_PX 2→3; all 6 samples OK at 1.3–4.6 px

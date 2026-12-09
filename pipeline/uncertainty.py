@@ -17,7 +17,7 @@ from pipeline.types import Keypoints, MarginEstimate
 
 logger = logging.getLogger(__name__)
 
-KP_SIGMA_PX = 2.0  # keypoint localisation noise of the pitch model, per coordinate
+KP_SIGMA_PX = 3.0  # keypoint noise per coordinate; ~2.8 px RANSAC-inlier residual on the samples (T10)
 BOX_SIGMA_PX = 2.0  # bounding-box edge jitter of the player/ball detector, per coordinate
 N_SAMPLES = 200
 BAND_FLOOR_M = 0.10  # never call a margin decisive below 10 cm, whatever the spread says

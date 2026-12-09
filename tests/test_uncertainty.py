@@ -14,7 +14,7 @@ H_VIEW = cv2.getPerspectiveTransform(
     np.float32([[0, 0], [60, 0], [60, 70], [0, 70]]),
     np.float32([[150, 180], [1750, 180], [2400, 1150], [-500, 1150]]),
 ).astype(np.float64)
-PENALTY_AREA_KPS = [0, 1, 6, 7, 8, 9, 10, 11, 12]  # all at x <= 20.15 m
+PENALTY_AREA_KPS = [0, 1, 6, 7, 8, 9, 10, 11, 12]  # all at x <= 16.5 m
 
 
 def keypoints(only=PENALTY_AREA_KPS) -> Keypoints:
