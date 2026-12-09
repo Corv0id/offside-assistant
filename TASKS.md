@@ -1,0 +1,134 @@
+# Semi-Automated Offside Assistant
+
+> Single source of truth for this project. Claude updates it after every task (next-task skill).
+> Fresh session? Read this file + `git log --oneline -10`, then say "next task".
+
+## Summary
+A local tool that, given a football broadcast clip, a human-selected kick frame and a clicked receiver,
+decides whether the receiver was in an offside position. It draws the offside line in perspective on the
+frame and on a top-down pitch. It returns "too close to call" when the margin falls inside an uncertainty
+band estimated per situation by perturbing the pitch keypoints. Semi-automated is a deliberate design choice:
+the human picks the kick frame and the receiver, as in real semi-automated VAR.
+Done = a local Gradio demo that works on 5–6 example situations, plus a README that explains the pipeline
+and the homography approach. Out of scope for v1: HF Space deployment, dataset/model repos, model cards,
+written report, CoreML export, a 30–50 situation labeled set, formal ablations, multi-detector benchmark.
+
+## Architecture notes
+- Stack: Python 3.12 managed by `uv` (system Python 3.15 is too new for torch wheels); PyTorch on
+  **MPS** with CPU fallback; ultralytics (YOLO), supervision, `sports` (roboflow, git install), opencv-python,
+  numpy, gradio, huggingface_hub (plus transformers/umap-learn/scikit-learn pulled in for TeamClassifier).
+  Test runner: pytest. Fast tests: `uv run pytest`. Model tests (need downloaded weights): `uv run pytest -m slow`.
+  `pytest` is configured with `addopts = -m "not slow"`, so slow tests only run when asked for.
+  No dependencies beyond this list without asking.
+- Layout:
+  - `pipeline/__init__.py`: sets `PYTORCH_ENABLE_MPS_FALLBACK=1` before any torch import.
+  - `pipeline/device.py`: `get_device() -> str` returns "mps" or "cpu" and logs a **loud warning** on CPU fallback.
+  - `pipeline/types.py`: all shared dataclasses (below). `pipeline/pitch.py`: pitch geometry in metres.
+  - `pipeline/detect.py`: YOLO wrappers (players/ball, pitch keypoints).
+  - `pipeline/calibrate.py`: keypoints to validated, smoothed homography (stage 3).
+  - `pipeline/project.py`: ground-point functions, image/pitch projection, receiver selection.
+  - `pipeline/teams.py`: team split, goalkeeper assignment, attacking direction.
+  - `pipeline/offside.py`: the law-faithful decision, pure functions only.
+  - `pipeline/uncertainty.py`: Monte Carlo margin uncertainty, which drives TOO_CLOSE.
+  - `pipeline/render.py`: calibration overlay, offside line on the frame, top-down view.
+  - `pipeline/analyze.py`: `analyze_frame(...)` orchestration. `app.py`: Gradio UI.
+  - `scripts/`: fetch_models.py, inspect_calibration.py, analyze.py (CLI), run_examples.py.
+  - `eval/situations.json`: 5–6 demo situations. `models/`, `data/`, `out/` are gitignored.
+  - `tests/`: one test file per module; synthetic data unless marked `@pytest.mark.slow`.
+- Pitch frame (metres everywhere; convert to cm/px **only in render.py**): from
+  `SoccerPitchConfiguration` (which is in cm) divided by 100. Origin at a corner, x runs along the length
+  `[0, PITCH_LENGTH_M]`, y runs along the width `[0, PITCH_WIDTH_M]`, and the goal lines are x=0 and
+  x=PITCH_LENGTH_M. `pipeline/pitch.py` exports `PITCH_LENGTH_M`, `PITCH_WIDTH_M`, `VERTICES_M` (32,2) (same
+  order as the keypoint model output), and `CONFIG` (the original SoccerPitchConfiguration).
+- Homography convention: fit **pitch→image** (`H_p2i`) with `cv2.findHomography(pitch_pts, img_pts, cv2.RANSAC,
+  RANSAC_THRESH_PX)` so the RANSAC threshold and reprojection error are in pixels. `H_i2p = inv(H_p2i)`. Both are
+  normalised so `H[2,2] == 1`. Projection uses `cv2.perspectiveTransform`. Deliberate deviation:
+  `sports.common.view.ViewTransformer` is **not** used because it refits internally without RANSAC and hides
+  the matrix. We need the matrix as a first-class value for validation, smoothing and perturbation.
+- Key interfaces (`pipeline/types.py`):
+  ```python
+  @dataclass(frozen=True)
+  class FrameDetections:          # stage 1
+      boxes: np.ndarray           # (N,4) float xyxy, pixels
+      classes: tuple[str, ...]    # each in {"player","goalkeeper","referee","ball"}
+      confidences: np.ndarray     # (N,)
+  @dataclass(frozen=True)
+  class Keypoints:                # injectable/perturbable; index i <-> VERTICES_M[i]
+      xy: np.ndarray              # (32,2) pixels
+      conf: np.ndarray            # (32,)
+  class CalibStatus(str, Enum): OK="ok"; REUSED="reused_last_good"; FAILED="failed"
+  @dataclass(frozen=True)
+  class Calibration:              # stage 3 output, first-class (never hidden in render)
+      H_p2i: np.ndarray | None; H_i2p: np.ndarray | None
+      status: CalibStatus
+      flags: tuple[str, ...]      # subset of: few_points, near_collinear, clustered, ill_conditioned,
+                                  # high_reproj, cut, smoothed
+      keypoints: Keypoints        # the input that produced this calibration
+      inlier_mask: np.ndarray     # (32,) bool
+      reproj_error_px: float      # mean over inliers; nan if none
+  class Verdict(str, Enum): OFFSIDE; ONSIDE; TOO_CLOSE; NOT_APPLICABLE; UNDECIDABLE
+  @dataclass(frozen=True)
+  class OffsideDecision:
+      verdict: Verdict
+      offside_line_x_m: float | None    # governing line (stricter of ball line and defender line)
+      defender_line_x_m: float | None
+      ball_line_x_m: float | None
+      second_last_defender_idx: int | None   # index into the defenders_xy passed in
+      margin_m: float | None            # attacker depth minus governing depth; >0 means beyond the line
+      reasons: tuple[str, ...]
+  @dataclass(frozen=True)
+  class MarginEstimate: mean_m: float; std_m: float; n_valid: int
+  ```
+- Ground point is swappable: `project.GROUND_POINTS = {"bottom_center": fn, "centroid": fn}`, where each
+  `fn(boxes (N,4)) -> (N,2)`. Default is `"bottom_center"`, and every pipeline entry point takes
+  `ground_point: str = "bottom_center"`.
+- Calibration constants (module-level in calibrate.py; the values are provisional and get tuned in T10):
+  `KP_CONF_THRESHOLD=0.5, MIN_POINTS=4, RANSAC_THRESH_PX=5.0, MIN_SPREAD_RATIO=0.05, MIN_HULL_AREA_FRAC=0.01,
+  MAX_NORM_COND=1e7, MAX_REPROJ_PX=8.0, HIST_CORR_CUT=0.5, REPROJ_SPIKE_FACTOR=3.0, REPROJ_SPIKE_MIN_PX=10.0,
+  SMOOTH_ALPHA=0.6`.
+- Offside rules (offside.py, `decide_offside(attacker_xy, ball_xy | None, defenders_xy (M,2), attack_dir: int,
+  pitch_length: float, restart: str = "open_play", tolerance_m: float = 0.0) -> OffsideDecision`):
+  1. `depth(x) = x if attack_dir == +1 else pitch_length - x` (larger = nearer the opponents' goal line).
+  2. restart in {"goal_kick","throw_in","corner_kick"} → NOT_APPLICABLE.
+  3. M < 2 → UNDECIDABLE ("second-last opponent not visible").
+  4. attacker depth <= pitch_length/2 → ONSIDE ("not in opponents' half"; being level with halfway counts as own half).
+  5. Second-last opponent = 2nd-largest depth among **all** defenders, goalkeeper included. Do not assume the
+     keeper is deepest.
+  6. Ball line = ball depth. If ball_xy is None, use the defender line only and add reason "ball_not_detected".
+  7. governing depth = max(defender depth, ball depth); margin = attacker depth − governing depth.
+  8. If tolerance_m > 0 and |margin| <= tolerance_m → TOO_CLOSE. Else if margin > 0 → OFFSIDE. Else ONSIDE
+     (level = onside).
+  Line x values are converted back from depth to pitch x.
+- Uncertainty band: `tolerance_m = max(2 * std_m, BAND_FLOOR_M)`, where std_m comes from Monte Carlo over
+  keypoint pixel noise and bbox jitter (T15).
+- Conventions: small focused diffs; no reformatting outside the task; numpy arrays, not lists, across module
+  boundaries; failures are **returned as status/flags**, never swallowed; nothing in pipeline/ prints (use
+  `logging`). AGPL-3.0 applies via the Ultralytics weights and `sports` is MIT; both go in the README.
+
+## Tasks
+| ID | Title | Goal | Files | Depends on | Test command | Owner | Status |
+|----|-------|------|-------|------------|--------------|-------|--------|
+| T1 | Scaffold + env + models | uv project (py3.12), deps, pytest config with slow marker, pipeline/__init__.py, device.py, types.py, pitch.py, .gitignore, scripts/fetch_models.py (pulls the 2 martinjolif models and a few sample frames), MPS verified with a smoke inference; record weight filenames, class names and keypoint order in Architecture notes | pyproject.toml, .gitignore, pipeline/__init__.py, pipeline/device.py, pipeline/types.py, pipeline/pitch.py, scripts/fetch_models.py, tests/test_smoke.py | - | `uv run pytest` | claude | todo |
+| T2 | Ground points + projection | project.py: bottom_center, centroid, GROUND_POINTS registry, `image_to_pitch(H_i2p, pts)`, `pitch_to_image(H_p2i, pts)`, `select_player(boxes, click_xy, max_dist_px=50) -> int or None` (smallest box containing the click, else nearest bottom-center within max_dist_px) | pipeline/project.py, tests/test_project.py | T1 | `uv run pytest tests/test_project.py` | worker | todo |
+| T3 | Keypoint selection | calibrate.py: `select_correspondences(kps, conf_thr=KP_CONF_THRESHOLD) -> (img_pts, pitch_pts, mask)` plus `has_min_points(mask)`; synthetic tests for threshold edges and the <4 case | pipeline/calibrate.py, tests/test_calibrate_select.py | T1 | `uv run pytest tests/test_calibrate_select.py` | worker | todo |
+| T4 | RANSAC fit + reprojection | calibrate.py: `fit_homography(img_pts, pitch_pts) -> (H_p2i, H_i2p, inlier_mask, reproj_px)` using the convention in the notes; tests: recover a known synthetic H, reject injected outliers, reproj near 0 on clean data | pipeline/calibrate.py, tests/test_calibrate_fit.py | T3 | `uv run pytest tests/test_calibrate_fit.py` | worker | todo |
+| T5 | Degeneracy checks | calibrate.py: `check_point_geometry(img_pts, image_shape) -> tuple[str,...]` (near_collinear: singular-value ratio s2/s1 of centred points < MIN_SPREAD_RATIO; clustered: convex hull area / image area < MIN_HULL_AREA_FRAC) and `normalized_condition(H_p2i, img_pts, pitch_pts) -> float` (Hartley-normalise both point sets, cond of T_img @ H @ inv(T_pitch)); tests with collinear, clustered and well-spread sets | pipeline/calibrate.py, tests/test_calibrate_geometry.py | T4 | `uv run pytest tests/test_calibrate_geometry.py` | worker | todo |
+| T6 | Camera-cut detection | calibrate.py: `hist_correlation(prev_frame, frame)` (HSV H+S hist, cv2.HISTCMP_CORREL) and `is_cut(prev_frame, frame, prev_H_p2i, img_pts, pitch_pts, recent_reproj_median) -> bool` (corr < HIST_CORR_CUT, or reproj of prev H on current points > max(REPROJ_SPIKE_FACTOR*median, REPROJ_SPIKE_MIN_PX)); synthetic frame tests | pipeline/calibrate.py, tests/test_calibrate_cut.py | T4 | `uv run pytest tests/test_calibrate_cut.py` | worker | todo |
+| T7 | Temporal smoothing | calibrate.py: `HomographySmoother(alpha=SMOOTH_ALPHA)` with `.update(H_p2i) -> H_p2i` and `.reset()`; smooths the image positions of a fixed 5x3 grid of pitch points by EMA, then refits H from the grid; tests: constant H passes through unchanged, a step converges, reset drops history | pipeline/calibrate.py, tests/test_calibrate_smooth.py | T4 | `uv run pytest tests/test_calibrate_smooth.py` | worker | todo |
+| T8 | Calibrator orchestrator | Stateful `Calibrator.calibrate(frame, keypoints) -> Calibration`: select → min-points → fit → geometry/cond/reproj checks → cut → smoothing (reset on cut, never across one); on failure reuse last good H with status REUSED and flags, or FAILED with no history; also stateless `calibrate_single(frame, keypoints)` for single-frame and perturbation use. Synthetic sequence tests covering every flag | pipeline/calibrate.py, tests/test_calibrator.py | T5, T6, T7 | `uv run pytest tests/test_calibrator.py` | claude | todo |
+| T9 | Calibration overlay | render.py: `draw_calibration_overlay(frame, calib) -> image` projects all pitch edges (CONFIG.edges) through H_p2i and draws a status banner (green OK, amber REUSED, red FAILED) listing the flags and reproj px. Lets a bad homography be seen at once | pipeline/render.py, tests/test_render_overlay.py | T2, T8 | `uv run pytest tests/test_render_overlay.py` | worker | todo |
+| T10 | Model wrappers + visual check | detect.py: `PlayerDetector.detect(frame) -> FrameDetections`, `PitchKeypointDetector.detect(frame) -> Keypoints` on get_device(); scripts/inspect_calibration.py writes overlays for sample frames to out/; tune calibration constants on the samples | pipeline/detect.py, scripts/inspect_calibration.py, tests/test_detect.py | T1, T9 | `uv run pytest -m slow tests/test_detect.py` | claude | todo |
+| T11 | Offside law logic | offside.py `decide_offside` exactly per the rules in the notes; exhaustive synthetic tests: both attack directions, keeper not deepest, ball line stricter than defender line, level = onside, own half, halfway line, restarts, M<2, missing ball, tolerance band | pipeline/offside.py, tests/test_offside.py | T1 | `uv run pytest tests/test_offside.py` | worker | todo |
+| T12 | GK + attack direction (pure) | teams.py: `assign_goalkeepers(gk_xy, outfield_xy, outfield_team) -> (G,) team ids` (nearest team centroid) and `infer_attack_direction(def_outfield_xy, def_gk_xy or None, pitch_length) -> (dir:int, basis:str)` (defending GK side if present, else defending team mean x); synthetic tests | pipeline/teams.py, tests/test_teams.py | T1 | `uv run pytest tests/test_teams.py` | worker | todo |
+| T13 | Team classification | teams.py: wrap sports TeamClassifier (fit on player crops sampled across the clip, MPS for SigLIP, CPU for UMAP/KMeans), `split_teams(frame, detections) -> team ids`; referees excluded | pipeline/teams.py, tests/test_teams_classifier.py | T10, T12 | `uv run pytest -m slow tests/test_teams_classifier.py` | claude | todo |
+| T14 | Offside renderings | render.py: `draw_offside_line(frame, H_p2i, line_x_m, color)` (points (x,0) and (x,W) through H_p2i, clipped to the image) and `render_topdown(xy_m, team_ids, ball_m, line_x_m, highlight_idx)` via sports.annotators.soccer (m→cm here only); tests on a synthetic H | pipeline/render.py, tests/test_render_offside.py | T2 | `uv run pytest tests/test_render_offside.py` | worker | todo |
+| T15 | Uncertainty band | uncertainty.py: Monte Carlo over keypoint pixel noise and bbox jitter (calibrate_single on perturbed Keypoints, re-project attacker/defender/ball) → MarginEstimate; choose sigma defaults and BAND_FLOOR_M; tests that std grows with noise and with distance from keypoints | pipeline/uncertainty.py, tests/test_uncertainty.py | T8, T11 | `uv run pytest tests/test_uncertainty.py` | claude | todo |
+| T16 | analyze_frame + CLI | analyze.py: `analyze_frame(frame, click_xy, *, direction="auto", restart="open_play", ground_point="bottom_center", keypoints=None) -> AnalysisResult` (calibration, detections, pitch positions, teams, direction, decision, margin, both images); scripts/analyze.py CLI | pipeline/analyze.py, scripts/analyze.py, tests/test_analyze.py | T13, T14, T15 | `uv run pytest -m slow tests/test_analyze.py` | claude | todo |
+| T17 | Gradio app | app.py: upload clip → frame slider → click receiver → verdict + frame overlay + top-down + diagnostics (calib status/flags, reproj px, margin ± band); direction override and restart dropdown | app.py | T16 | `uv run pytest` | claude | todo |
+| T18 | Demo situations | You supply 5–6 public clips; build eval/situations.json (clip, kick frame, receiver click, expected call) and scripts/run_examples.py, which runs them and reports agreement | eval/situations.json, scripts/run_examples.py | T16 | `uv run python scripts/run_examples.py` | claude | todo |
+| T19 | README | Pipeline, homography approach and failure modes, uncertainty band, semi-automation as a design choice, limitations, licensing (AGPL/MIT), how to run | README.md | T17, T18 | `uv run pytest` | claude | todo |
+
+Status values: todo / in-progress / done / blocked
+
+## Log
+- 2026-12-09 plan created
