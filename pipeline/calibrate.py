@@ -8,7 +8,7 @@ prints (use logging if diagnostics are ever needed).
 import cv2
 import numpy as np
 
-from pipeline.pitch import VERTICES_M
+from pipeline.pitch import PITCH_LENGTH_M, PITCH_WIDTH_M, VERTICES_M
 from pipeline.project import pitch_to_image
 from pipeline.types import Keypoints
 
@@ -315,3 +315,71 @@ def is_cut(
         if err > limit:
             return True
     return False
+
+
+# --- temporal smoothing ------------------------------------------------------
+
+# Fixed 5x3 grid of 15 pitch points (all combinations of x in
+# [0, PITCH_LENGTH_M] with 5 stops and y in [0, PITCH_WIDTH_M] with 3 stops),
+# shape (15,2) float64. HomographySmoother smooths the image positions of
+# these points and refits the homography from them.
+_SMOOTH_GRID_M: np.ndarray = np.stack(
+    np.meshgrid(
+        np.linspace(0.0, PITCH_LENGTH_M, 5),
+        np.linspace(0.0, PITCH_WIDTH_M, 3),
+        indexing="xy",
+    ),
+    axis=-1,
+).reshape(-1, 2).astype(np.float64)
+
+
+def _refit_grid_homography(state: np.ndarray) -> np.ndarray:
+    """Least-squares homography mapping _SMOOTH_GRID_M to ``state``, with H[2,2] == 1."""
+    H, _ = cv2.findHomography(_SMOOTH_GRID_M, state, 0)
+    H = np.asarray(H, dtype=np.float64)
+    return H / H[2, 2]
+
+
+class HomographySmoother:
+    """Temporal (EMA) smoother for pitch->image homographies.
+
+    Instead of smoothing the 9 homography entries directly (which is not
+    geometrically meaningful), the image positions of a fixed 15-point (5x3)
+    pitch grid are smoothed with an exponential moving average, and the
+    homography is refit from the smoothed grid on every update.
+
+    Args:
+        alpha: EMA weight of the *new* observation in ``[0, 1]``. ``1.0``
+            disables smoothing (each input is returned unchanged).
+    """
+
+    def __init__(self, alpha: float = SMOOTH_ALPHA) -> None:
+        self.alpha = float(alpha)
+        self._state: np.ndarray | None = None
+
+    def update(self, H_p2i: np.ndarray) -> np.ndarray:
+        """Ingest one frame's homography and return the smoothed one.
+
+        Args:
+            H_p2i: (3,3) current pitch->image homography.
+
+        Returns:
+            (3,3) float64 smoothed homography, normalised so
+            ``H[2, 2] == 1``. The first call after construction/``reset()``
+            returns its input (up to numerical precision).
+        """
+        img = pitch_to_image(np.asarray(H_p2i, dtype=np.float64), _SMOOTH_GRID_M)
+        if self._state is None:
+            self._state = img
+        else:
+            self._state = self.alpha * img + (1.0 - self.alpha) * self._state
+        return _refit_grid_homography(self._state)
+
+    def reset(self) -> None:
+        """Drop all history; the next ``update`` returns its input unchanged."""
+        self._state = None
+
+    @property
+    def has_history(self) -> bool:
+        """True after at least one ``update`` since construction/``reset()``."""
+        return self._state is not None
