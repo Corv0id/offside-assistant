@@ -113,7 +113,12 @@ written report, CoreML export, a 30–50 situation labeled set, formal ablations
      (level = onside).
   Line x values are converted back from depth to pitch x.
 - Uncertainty band: `tolerance_m = max(2 * std_m, BAND_FLOOR_M)`, where std_m comes from Monte Carlo over
-  keypoint pixel noise and bbox jitter (T15).
+  keypoint pixel noise and bbox jitter (T15). Settled interface: `estimate_margin(frame, keypoints, attacker_box (4,),
+  defender_boxes (M,4), ball_box | None, attack_dir, pitch_length, *, ground_point, kp_sigma_px=2.0, box_sigma_px=2.0,
+  n_samples=200, seed=0) -> MarginEstimate` (calibrate_single per sample, ball uses the same ground point) and
+  `tolerance_from(est)` (inf when there are fewer than 2 valid samples, which must not produce a confident verdict).
+  BAND_FLOOR_M=0.10. The sigmas are provisional, so check them against real keypoint jitter in T18. On a synthetic view
+  the std is about 6 cm near the keypoints and about 9 cm at 30 m of extrapolation.
 - Conventions: small focused diffs; no reformatting outside the task; numpy arrays, not lists, across module
   boundaries; failures are **returned as status/flags**, never swallowed; nothing in pipeline/ prints (use
   `logging`). AGPL-3.0 applies via the Ultralytics weights and `sports` is MIT; both go in the README.
@@ -135,7 +140,7 @@ written report, CoreML export, a 30–50 situation labeled set, formal ablations
 | T12 | GK + attack direction (pure) | teams.py: `assign_goalkeepers(gk_xy, outfield_xy, outfield_team) -> (G,) team ids` (nearest team centroid) and `infer_attack_direction(def_outfield_xy, def_gk_xy or None, pitch_length) -> (dir:int, basis:str)` (defending GK side if present, else defending team mean x); synthetic tests | pipeline/teams.py, tests/test_teams.py | T1 | `uv run pytest tests/test_teams.py` | worker | in-progress |
 | T13 | Team classification | teams.py: wrap sports TeamClassifier (fit on player crops sampled across the clip, MPS for SigLIP, CPU for UMAP/KMeans), `split_teams(frame, detections) -> team ids`; referees excluded | pipeline/teams.py, tests/test_teams_classifier.py | T10, T12 | `uv run pytest -m slow tests/test_teams_classifier.py` | claude | todo |
 | T14 | Offside renderings | render.py: `draw_offside_line(frame, H_p2i, line_x_m, color)` (points (x,0) and (x,W) through H_p2i, clipped to the image) and `render_topdown(xy_m, team_ids, ball_m, line_x_m, highlight_idx)` via sports.annotators.soccer (m→cm here only); tests on a synthetic H | pipeline/render.py, tests/test_render_offside.py | T2 | `uv run pytest tests/test_render_offside.py` | worker | todo |
-| T15 | Uncertainty band | uncertainty.py: Monte Carlo over keypoint pixel noise and bbox jitter (calibrate_single on perturbed Keypoints, re-project attacker/defender/ball) → MarginEstimate; choose sigma defaults and BAND_FLOOR_M; tests that std grows with noise and with distance from keypoints | pipeline/uncertainty.py, tests/test_uncertainty.py | T8, T11 | `uv run pytest tests/test_uncertainty.py` | claude | in-progress |
+| T15 | Uncertainty band | uncertainty.py: Monte Carlo over keypoint pixel noise and bbox jitter (calibrate_single on perturbed Keypoints, re-project attacker/defender/ball) → MarginEstimate; choose sigma defaults and BAND_FLOOR_M; tests that std grows with noise and with distance from keypoints | pipeline/uncertainty.py, tests/test_uncertainty.py | T8, T11 | `uv run pytest tests/test_uncertainty.py` | claude | done |
 | T16 | analyze_frame + CLI | analyze.py: `analyze_frame(frame, click_xy, *, direction="auto", restart="open_play", ground_point="bottom_center", keypoints=None) -> AnalysisResult` (calibration, detections, pitch positions, teams, direction, decision, margin, both images); scripts/analyze.py CLI | pipeline/analyze.py, scripts/analyze.py, tests/test_analyze.py | T13, T14, T15 | `uv run pytest -m slow tests/test_analyze.py` | claude | todo |
 | T17 | Gradio app | app.py: upload clip → frame slider → click receiver → verdict + frame overlay + top-down + diagnostics (calib status/flags, reproj px, margin ± band); direction override and restart dropdown | app.py | T16 | `uv run pytest` | claude | todo |
 | T18 | Demo situations | You supply 5–6 public clips; build eval/situations.json (clip, kick frame, receiver click, expected call) and scripts/run_examples.py, which runs them and reports agreement | eval/situations.json, scripts/run_examples.py | T16 | `uv run python scripts/run_examples.py` | claude | todo |
@@ -154,3 +159,4 @@ Status values: todo / in-progress / done / blocked
 - 2026-12-09 T7 done (worker): HomographySmoother EMA on 5x3 grid + LS refit; claude removed worker's unneeded Gauss-Newton polish; 8 tests
 - 2026-12-09 T8 done (claude): Calibrator + calibrate_single, cut-safe reuse, 15 synthetic sequence tests covering every flag
 - 2026-12-09 T11 done (worker): decide_offside per rules 1-8 (ball line, GK-agnostic 2nd-last, tolerance band); 23 tests
+- 2026-12-09 T15 done (claude): Monte Carlo estimate_margin + tolerance_from; 9 tests (noise, extrapolation distance, failures)
