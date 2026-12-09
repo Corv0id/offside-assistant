@@ -240,3 +240,78 @@ def normalized_condition(
     Hn = T_img @ np.asarray(H_p2i, dtype=np.float64) @ np.linalg.inv(T_pitch)
     cond = np.linalg.cond(Hn)
     return float(cond) if np.isfinite(cond) else float("inf")
+
+
+def hist_correlation(prev_frame: np.ndarray, frame: np.ndarray) -> float:
+    """Correlation between the HSV hue+saturation histograms of two frames.
+
+    Each BGR frame is converted to HSV and a 2D histogram over the hue
+    (50 bins, ``[0, 180]``) and saturation (60 bins, ``[0, 256]``) channels
+    is computed; both histograms are normalised and compared with
+    ``cv2.HISTCMP_CORREL``.
+
+    Args:
+        prev_frame: previous BGR uint8 frame, shape ``(h, w, 3)``.
+        frame: current BGR uint8 frame, shape ``(h, w, 3)``.
+
+    Returns:
+        Histogram correlation in ``[-1, 1]``: ~1 for the same scene, near
+        0 or negative for very different scenes.
+    """
+    hsv_prev = cv2.cvtColor(prev_frame, cv2.COLOR_BGR2HSV)
+    hsv_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    hist_prev = cv2.calcHist([hsv_prev], [0, 1], None, [50, 60], [0, 180, 0, 256])
+    hist_frame = cv2.calcHist([hsv_frame], [0, 1], None, [50, 60], [0, 180, 0, 256])
+    cv2.normalize(hist_prev, hist_prev)
+    cv2.normalize(hist_frame, hist_frame)
+    return float(cv2.compareHist(hist_prev, hist_frame, cv2.HISTCMP_CORREL))
+
+
+def is_cut(
+    prev_frame: np.ndarray | None,
+    frame: np.ndarray,
+    prev_H_p2i: np.ndarray | None,
+    img_pts: np.ndarray,
+    pitch_pts: np.ndarray,
+    recent_reproj_median: float | None,
+) -> bool:
+    """Detect a camera cut between the previous frame and the current frame.
+
+    A cut is declared when either the hue+saturation histogram correlation
+    drops below ``HIST_CORR_CUT`` (the scene changed), or the mean
+    reprojection error of the previous homography onto the current
+    keypoints exceeds ``max(REPROJ_SPIKE_FACTOR * recent_reproj_median,
+    REPROJ_SPIKE_MIN_PX)`` (the camera moved). When
+    ``recent_reproj_median`` is ``None`` or nan, only the
+    ``REPROJ_SPIKE_MIN_PX`` floor applies.
+
+    Args:
+        prev_frame: previous BGR uint8 frame, or ``None`` for the first
+            frame (which is never a cut).
+        frame: current BGR uint8 frame.
+        prev_H_p2i: previous pitch->image homography, or ``None`` if not
+            yet calibrated.
+        img_pts: (K,2) current image pixel keypoints.
+        pitch_pts: (K,2) corresponding pitch metre points.
+        recent_reproj_median: recent median reprojection error in pixels,
+            or ``None``/nan.
+
+    Returns:
+        True if a cut is detected, else False.
+    """
+    if prev_frame is None:
+        return False
+    if hist_correlation(prev_frame, frame) < HIST_CORR_CUT:
+        return True
+    if prev_H_p2i is not None and len(img_pts) > 0:
+        img_pts = np.asarray(img_pts, dtype=np.float64)
+        pitch_pts = np.asarray(pitch_pts, dtype=np.float64)
+        proj = pitch_to_image(prev_H_p2i, pitch_pts)
+        err = float(np.mean(np.linalg.norm(proj - img_pts, axis=1)))
+        if recent_reproj_median is None or np.isnan(recent_reproj_median):
+            limit = REPROJ_SPIKE_MIN_PX
+        else:
+            limit = max(REPROJ_SPIKE_FACTOR * float(recent_reproj_median), REPROJ_SPIKE_MIN_PX)
+        if err > limit:
+            return True
+    return False
