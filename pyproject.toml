@@ -1,0 +1,36 @@
+[project]
+name = "offside-assistant"
+version = "0.1.0"
+description = "Semi-automated offside assistant: homography-based offside line from broadcast frames"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "gradio>=6.33.0",
+    "huggingface-hub>=2.6.0",
+    "numpy>=2.5.5",
+    "opencv-python>=5.1.0.95",
+    "scikit-learn>=1.10.0",
+    "sports",
+    "supervision>=0.33.1",
+    "torch>=2.15.0",
+    "torchvision>=0.29.2",
+    "transformers>=5.27.0",
+    "ultralytics>=8.4.231",
+    "umap-learn>=0.6.0",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+sports = { git = "https://github.com/roboflow/sports.git" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-m \"not slow\""
+markers = ["slow: needs downloaded model weights (run with -m slow)"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]

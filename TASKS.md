@@ -40,6 +40,12 @@ written report, CoreML export, a 30–50 situation labeled set, formal ablations
   `[0, PITCH_LENGTH_M]`, y runs along the width `[0, PITCH_WIDTH_M]`, and the goal lines are x=0 and
   x=PITCH_LENGTH_M. `pipeline/pitch.py` exports `PITCH_LENGTH_M`, `PITCH_WIDTH_M`, `VERTICES_M` (32,2) (same
   order as the keypoint model output), and `CONFIG` (the original SoccerPitchConfiguration).
+- Models (T1, fetched by `scripts/fetch_models.py` into `models/`): `yolo-football-player-detection.pt`
+  (YOLO11m detect; names `{0:'ball',1:'goalkeeper',2:'player',3:'referee'}`) and `yolo-football-pitch-detection.pt`
+  (YOLO pose, single class `football_pitch`, kpt_shape [32,3]; keypoint i ↔ `VERTICES_M[i]`, i.e.
+  SoccerPitchConfiguration vertex order, whose labels run 01..13,15..18,20..32,14,19). Use `result.keypoints.xy[0]`
+  and `.conf[0]`. Sample frames: `data/samples/sample_0{0..5}.jpg` (1920x1080, pitch dataset test split).
+  `SoccerPitchConfiguration` is 12000x7000 cm, so the pitch is **120 m x 70 m** (not 105x68). Pytest has `pythonpath=["."]`.
 - Homography convention: fit **pitch→image** (`H_p2i`) with `cv2.findHomography(pitch_pts, img_pts, cv2.RANSAC,
   RANSAC_THRESH_PX)` so the RANSAC threshold and reprojection error are in pixels. `H_i2p = inv(H_p2i)`. Both are
   normalised so `H[2,2] == 1`. Projection uses `cv2.perspectiveTransform`. Deliberate deviation:
@@ -108,7 +114,7 @@ written report, CoreML export, a 30–50 situation labeled set, formal ablations
 ## Tasks
 | ID | Title | Goal | Files | Depends on | Test command | Owner | Status |
 |----|-------|------|-------|------------|--------------|-------|--------|
-| T1 | Scaffold + env + models | uv project (py3.12), deps, pytest config with slow marker, pipeline/__init__.py, device.py, types.py, pitch.py, .gitignore, scripts/fetch_models.py (pulls the 2 martinjolif models and a few sample frames), MPS verified with a smoke inference; record weight filenames, class names and keypoint order in Architecture notes | pyproject.toml, .gitignore, pipeline/__init__.py, pipeline/device.py, pipeline/types.py, pipeline/pitch.py, scripts/fetch_models.py, tests/test_smoke.py | - | `uv run pytest` | claude | in-progress |
+| T1 | Scaffold + env + models | uv project (py3.12), deps, pytest config with slow marker, pipeline/__init__.py, device.py, types.py, pitch.py, .gitignore, scripts/fetch_models.py (pulls the 2 martinjolif models and a few sample frames), MPS verified with a smoke inference; record weight filenames, class names and keypoint order in Architecture notes | pyproject.toml, .gitignore, pipeline/__init__.py, pipeline/device.py, pipeline/types.py, pipeline/pitch.py, scripts/fetch_models.py, tests/test_smoke.py | - | `uv run pytest` | claude | done |
 | T2 | Ground points + projection | project.py: bottom_center, centroid, GROUND_POINTS registry, `image_to_pitch(H_i2p, pts)`, `pitch_to_image(H_p2i, pts)`, `select_player(boxes, click_xy, max_dist_px=50) -> int or None` (smallest box containing the click, else nearest bottom-center within max_dist_px) | pipeline/project.py, tests/test_project.py | T1 | `uv run pytest tests/test_project.py` | worker | todo |
 | T3 | Keypoint selection | calibrate.py: `select_correspondences(kps, conf_thr=KP_CONF_THRESHOLD) -> (img_pts, pitch_pts, mask)` plus `has_min_points(mask)`; synthetic tests for threshold edges and the <4 case | pipeline/calibrate.py, tests/test_calibrate_select.py | T1 | `uv run pytest tests/test_calibrate_select.py` | worker | todo |
 | T4 | RANSAC fit + reprojection | calibrate.py: `fit_homography(img_pts, pitch_pts) -> (H_p2i, H_i2p, inlier_mask, reproj_px)` using the convention in the notes; tests: recover a known synthetic H, reject injected outliers, reproj near 0 on clean data | pipeline/calibrate.py, tests/test_calibrate_fit.py | T3 | `uv run pytest tests/test_calibrate_fit.py` | worker | todo |
@@ -132,3 +138,4 @@ Status values: todo / in-progress / done / blocked
 
 ## Log
 - 2026-12-09 plan created
+- 2026-12-09 T1 done (claude): uv py3.12 env, core types/pitch/device, models + 6 samples fetched, MPS smoke inference passes
