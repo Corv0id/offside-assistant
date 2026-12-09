@@ -136,3 +136,107 @@ def fit_homography(
         reproj_px = float(np.mean(np.linalg.norm(diff, axis=1)))
 
     return H_p2i, H_i2p, inlier_mask, reproj_px
+
+
+def check_point_geometry(
+    img_pts: np.ndarray, image_shape: tuple[int, ...]
+) -> tuple[str, ...]:
+    """Flag degenerate image-point geometry for a calibration.
+
+    Inspects the selected image points and returns the subset of the flags
+    ``near_collinear`` and ``clustered`` that apply, in that order (empty
+    tuple if neither applies).
+
+    Args:
+        img_pts: (K,2) image pixel points.
+        image_shape: the frame's ``.shape`` -- ``(h, w)`` or ``(h, w, c)``.
+
+    Returns:
+        A tuple drawn from ``("near_collinear", "clustered")``:
+
+        * ``near_collinear`` -- the centred points have singular-value ratio
+          ``s[1] / s[0] < MIN_SPREAD_RATIO`` (or ``s[0] == 0``), i.e. they lie
+          on (or near) a line.
+        * ``clustered`` -- the convex-hull area of the points is a fraction
+          ``< MIN_HULL_AREA_FRAC`` of the image area ``h * w``, i.e. they are
+          bunched into a small region.
+
+        If ``K < 3`` both flags are returned, since neither test is meaningful.
+    """
+    img_pts = np.asarray(img_pts, dtype=np.float64)
+    K = img_pts.shape[0]
+    if K < 3:
+        return ("near_collinear", "clustered")
+
+    h = image_shape[0]
+    w = image_shape[1]
+
+    flags: list[str] = []
+
+    # near_collinear: singular values of the centred point matrix.
+    centred = img_pts - img_pts.mean(axis=0)
+    s = np.linalg.svd(centred, compute_uv=False)
+    if s[0] == 0 or s[1] / s[0] < MIN_SPREAD_RATIO:
+        flags.append("near_collinear")
+
+    # clustered: convex-hull area as a fraction of the image area.
+    hull = cv2.convexHull(img_pts.astype(np.float32))
+    area = cv2.contourArea(hull)
+    if area / (h * w) < MIN_HULL_AREA_FRAC:
+        flags.append("clustered")
+
+    return tuple(flags)
+
+
+def _hartley_normalizer(pts: np.ndarray) -> np.ndarray:
+    """Build a 3x3 similarity that Hartley-normalises a set of 2D points.
+
+    The returned ``T`` translates the point centroid to the origin and scales
+    so that the mean distance of the points from the origin is ``sqrt(2)``. If
+    the mean distance is 0 (all points identical) the scale is 1, leaving a
+    pure translation.
+
+    Args:
+        pts: (K,2) points.
+
+    Returns:
+        (3,3) float64 matrix ``T`` with ``T @ [x, y, 1]`` giving the
+        normalised point.
+    """
+    pts = np.asarray(pts, dtype=np.float64)
+    c = pts.mean(axis=0)
+    mean_dist = float(np.linalg.norm(pts - c, axis=1).mean())
+    scale = np.sqrt(2.0) / mean_dist if mean_dist != 0 else 1.0
+    return np.array(
+        [
+            [scale, 0.0, -scale * c[0]],
+            [0.0, scale, -scale * c[1]],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+
+
+def normalized_condition(
+    H_p2i: np.ndarray, img_pts: np.ndarray, pitch_pts: np.ndarray
+) -> float:
+    """Condition number of a homography under Hartley point normalisation.
+
+    Both point sets are Hartley-normalised and the homography is conjugated as
+    ``Hn = T_img @ H_p2i @ inv(T_pitch)``; the (2-norm) condition number of
+    ``Hn`` is returned. This is a scale/translation-invariant measure of how
+    ill-conditioned the calibration is.
+
+    Args:
+        H_p2i: (3,3) pitch->image homography (``H[2,2] == 1``).
+        img_pts: (K,2) image pixel points.
+        pitch_pts: (K,2) pitch metre points.
+
+    Returns:
+        ``float(np.linalg.cond(Hn))``, or ``float("inf")`` if it is not finite.
+    """
+    T_img = _hartley_normalizer(img_pts)
+    T_pitch = _hartley_normalizer(pitch_pts)
+    Hn = T_img @ np.asarray(H_p2i, dtype=np.float64) @ np.linalg.inv(T_pitch)
+    cond = np.linalg.cond(Hn)
+    return float(cond) if np.isfinite(cond) else float("inf")
