@@ -20,7 +20,9 @@ import numpy as np
 import supervision as sv
 
 from pipeline.pitch import CONFIG, PITCH_WIDTH_M
+from pipeline.pitch import VERTICES_M
 from pipeline.project import pitch_to_image
+from pipeline.types import CalibStatus, Calibration
 from sports.annotators.soccer import (
     draw_paths_on_pitch,
     draw_pitch,
@@ -35,6 +37,7 @@ __all__ = [
     "HIGHLIGHT_COLOR",
     "draw_offside_line",
     "render_topdown",
+    "draw_calibration_overlay",
 ]
 
 # OpenCV BGR colours.
@@ -152,3 +155,75 @@ def render_topdown(
         )
 
     return pitch
+
+
+# BGR colours for the calibration overlay.
+_MAGENTA_BGR = (255, 0, 255)
+_KEYPOINT_INLIER_BGR = (0, 255, 0)
+_KEYPOINT_OUTLIER_BGR = (0, 0, 255)
+_BANNER_COLORS = {
+    CalibStatus.OK: (0, 160, 0),
+    CalibStatus.REUSED: (0, 165, 255),
+    CalibStatus.FAILED: (0, 0, 200),
+}
+
+
+def draw_calibration_overlay(
+    frame: np.ndarray, calib: Calibration
+) -> np.ndarray:
+    """Draw a calibration overlay on a copy of ``frame`` and return it.
+
+    Projects every edge in ``CONFIG.edges`` through ``calib.H_p2i`` (when it
+    is not ``None``) and draws the visible segments in magenta, so a bad
+    homography is obvious at a glance. Also draws the detected keypoints
+    (filled green circles for inliers, red outline circles for
+    non-inliers with confidence >= 0.5) and a status banner across the top
+    of the frame (green for OK, amber for REUSED, red for FAILED) listing
+    the status, the reprojection error and the flags.
+
+    The input frame is never mutated.
+
+    Args:
+        frame: (H,W,3) BGR uint8 image. Not modified.
+        calib: calibration result to visualise.
+
+    Returns:
+        (H,W,3) uint8 image with the overlay drawn.
+    """
+    out = np.asarray(frame).copy()
+    h, w = out.shape[:2]
+
+    if calib.H_p2i is not None:
+        for i, j in CONFIG.edges:
+            pts = pitch_to_image(
+                calib.H_p2i, np.array([VERTICES_M[i - 1], VERTICES_M[j - 1]])
+            )
+            if not np.isfinite(pts).all():
+                continue
+            p1 = (int(round(pts[0, 0])), int(round(pts[0, 1])))
+            p2 = (int(round(pts[1, 0])), int(round(pts[1, 1])))
+            ok, p1, p2 = cv2.clipLine((0, 0, w, h), p1, p2)
+            if ok:
+                cv2.line(out, p1, p2, _MAGENTA_BGR, 2)
+
+    xy = np.asarray(calib.keypoints.xy, dtype=np.float64)
+    conf = np.asarray(calib.keypoints.conf, dtype=np.float64)
+    inlier = np.asarray(calib.inlier_mask, dtype=bool)
+    for k in range(xy.shape[0]):
+        if not np.isfinite(xy[k]).all():
+            continue
+        center = (int(round(xy[k, 0])), int(round(xy[k, 1])))
+        if inlier[k]:
+            cv2.circle(out, center, 6, _KEYPOINT_INLIER_BGR, -1)
+        elif conf[k] >= 0.5:
+            cv2.circle(out, center, 6, _KEYPOINT_OUTLIER_BGR, 2)
+
+    cv2.rectangle(out, (0, 0), (w - 1, 39), _BANNER_COLORS[calib.status], -1)
+    reproj = calib.reproj_error_px
+    reproj_txt = "n/a" if np.isnan(reproj) else f"{reproj:.1f}px"
+    text = (
+        f"{calib.status.value} | reproj {reproj_txt} "
+        f"| {', '.join(calib.flags) or 'no flags'}"
+    )
+    cv2.putText(out, text, (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
+    return out
