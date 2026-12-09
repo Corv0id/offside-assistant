@@ -5,12 +5,16 @@ correspondences. All functions take/return float64 numpy arrays; nothing here
 prints (use logging if diagnostics are ever needed).
 """
 
+import logging
+from collections import deque
+from dataclasses import dataclass
+
 import cv2
 import numpy as np
 
 from pipeline.pitch import PITCH_LENGTH_M, PITCH_WIDTH_M, VERTICES_M
 from pipeline.project import pitch_to_image
-from pipeline.types import Keypoints
+from pipeline.types import CalibStatus, Calibration, Keypoints
 
 __all__ = [
     "KP_CONF_THRESHOLD",
@@ -26,6 +30,8 @@ __all__ = [
     "SMOOTH_ALPHA",
     "has_min_points",
     "select_correspondences",
+    "Calibrator",
+    "calibrate_single",
     "fit_homography",
 ]
 
@@ -383,3 +389,124 @@ class HomographySmoother:
     def has_history(self) -> bool:
         """True after at least one ``update`` since construction/``reset()``."""
         return self._state is not None
+
+
+# --- orchestration -----------------------------------------------------------
+logger = logging.getLogger(__name__)
+
+REPROJ_HISTORY = 10  # OK frames used for the running reprojection median (cut detection)
+
+
+@dataclass(frozen=True)
+class _Fit:
+    H_p2i: np.ndarray | None  # None when any check failed
+    flags: tuple[str, ...]
+    inlier_mask: np.ndarray  # (32,) bool
+    reproj_px: float
+    img_pts: np.ndarray  # selected correspondences, used by cut detection
+    pitch_pts: np.ndarray
+
+
+def _fit_and_check(image_shape: tuple[int, ...], keypoints: Keypoints) -> _Fit:
+    """select -> min points -> geometry -> RANSAC fit -> conditioning -> reprojection."""
+    img_pts, pitch_pts, mask = select_correspondences(keypoints)
+    no_inliers = np.zeros(len(mask), dtype=bool)
+
+    def failed(*flags: str, inliers: np.ndarray = no_inliers, reproj: float = float("nan")) -> _Fit:
+        return _Fit(None, flags, inliers, reproj, img_pts, pitch_pts)
+
+    if not has_min_points(mask):
+        return failed("few_points")
+    geometry_flags = check_point_geometry(img_pts, image_shape)
+    if geometry_flags:
+        return failed(*geometry_flags)
+
+    H_p2i, _, inliers, reproj = fit_homography(img_pts, pitch_pts)
+    full_inliers = no_inliers.copy()
+    full_inliers[np.flatnonzero(mask)] = inliers
+    if H_p2i is None:
+        return failed("ill_conditioned")
+    if inliers.sum() < MIN_POINTS:
+        return failed("few_points", inliers=full_inliers, reproj=reproj)
+    if normalized_condition(H_p2i, img_pts[inliers], pitch_pts[inliers]) > MAX_NORM_COND:
+        return failed("ill_conditioned", inliers=full_inliers, reproj=reproj)
+    if reproj > MAX_REPROJ_PX:
+        return failed("high_reproj", inliers=full_inliers, reproj=reproj)
+    return _Fit(H_p2i, (), full_inliers, reproj, img_pts, pitch_pts)
+
+
+def _inverse(H_p2i: np.ndarray) -> np.ndarray:
+    H_i2p = np.linalg.inv(H_p2i)
+    return H_i2p / H_i2p[2, 2]
+
+
+def _reproj_on_inliers(H_p2i: np.ndarray, keypoints: Keypoints, inlier_mask: np.ndarray) -> float:
+    if not inlier_mask.any():
+        return float("nan")
+    proj = pitch_to_image(H_p2i, VERTICES_M[inlier_mask])
+    return float(np.linalg.norm(proj - keypoints.xy[inlier_mask], axis=1).mean())
+
+
+def calibrate_single(frame: np.ndarray, keypoints: Keypoints) -> Calibration:
+    """Stateless calibration of one frame: OK or FAILED, no history, no smoothing."""
+    fit = _fit_and_check(frame.shape, keypoints)
+    if fit.H_p2i is None:
+        return Calibration(None, None, CalibStatus.FAILED, fit.flags, keypoints, fit.inlier_mask, fit.reproj_px)
+    return Calibration(
+        fit.H_p2i, _inverse(fit.H_p2i), CalibStatus.OK, fit.flags, keypoints, fit.inlier_mask, fit.reproj_px
+    )
+
+
+class Calibrator:
+    """Per-clip calibration with cut detection, EMA smoothing and last-good fallback.
+
+    A good fit is smoothed with the previous frames (flag ``smoothed`` when history was blended in).
+    A failed fit reuses the last good homography (status REUSED) unless a cut happened since,
+    in which case the status is FAILED: a homography is never carried across a cut.
+    """
+
+    def __init__(self, smooth_alpha: float = SMOOTH_ALPHA):
+        self._smoother = HomographySmoother(smooth_alpha)
+        self.reset()
+
+    def reset(self) -> None:
+        self._smoother.reset()
+        self._prev_frame: np.ndarray | None = None
+        self._last_good: np.ndarray | None = None
+        self._reproj_history: deque[float] = deque(maxlen=REPROJ_HISTORY)
+
+    def calibrate(self, frame: np.ndarray, keypoints: Keypoints) -> Calibration:
+        fit = _fit_and_check(frame.shape, keypoints)
+        median = float(np.median(self._reproj_history)) if self._reproj_history else None
+        cut = is_cut(self._prev_frame, frame, self._last_good, fit.img_pts, fit.pitch_pts, median)
+        self._prev_frame = frame
+        flags = list(fit.flags)
+        if cut:
+            logger.info("camera cut detected; dropping calibration history")
+            flags.append("cut")
+            self._smoother.reset()
+            self._last_good = None
+            self._reproj_history.clear()
+
+        if fit.H_p2i is not None:
+            if self._smoother.has_history:
+                flags.append("smoothed")
+            H_p2i = self._smoother.update(fit.H_p2i)
+            self._last_good = H_p2i
+            self._reproj_history.append(fit.reproj_px)
+            reproj = _reproj_on_inliers(H_p2i, keypoints, fit.inlier_mask)
+            return Calibration(
+                H_p2i, _inverse(H_p2i), CalibStatus.OK, tuple(flags), keypoints, fit.inlier_mask, reproj
+            )
+
+        if self._last_good is not None:
+            return Calibration(
+                self._last_good,
+                _inverse(self._last_good),
+                CalibStatus.REUSED,
+                tuple(flags),
+                keypoints,
+                fit.inlier_mask,
+                fit.reproj_px,
+            )
+        return Calibration(None, None, CalibStatus.FAILED, tuple(flags), keypoints, fit.inlier_mask, fit.reproj_px)
