@@ -112,6 +112,11 @@ written report, CoreML export, a 30–50 situation labeled set, formal ablations
   samples it gave clean 10/10 splits. `TeamSplitter` (sports' SigLIP+UMAP+KMeans, fitted per clip, which means per match:
   fitting across matches clusters by match) agrees 90–95% within one match and is kept as an option. Both return 0/1 for
   "player" and `NO_TEAM=-1` for everything else; keepers are assigned later from pitch positions.
+- analyze_frame (T16, settled): `analyze_frame(frame, click_xy, *, direction="auto"|+1|-1, restart, ground_point,
+  keypoints=None, detections=None, detectors=None, team_ids=None, n_samples=None) -> AnalysisResult` (decision,
+  calibration, detections, pitch_xy, team_ids, receiver_idx, defender_idx, attack_dir, direction_basis, margin, tolerance_m,
+  frame_image, calibration_image, topdown_image). The receiver is the nearest "player"-class box. Defenders are the players
+  and keepers of the other team. `second_last_defender_idx` is rewritten to index into detections. CLI: `scripts/analyze.py`.
 - Offside rules (offside.py, `decide_offside(attacker_xy, ball_xy | None, defenders_xy (M,2), attack_dir: int,
   pitch_length: float, restart: str = "open_play", tolerance_m: float = 0.0) -> OffsideDecision`):
   1. `depth(x) = x if attack_dir == +1 else pitch_length - x` (larger = nearer the opponents' goal line).
@@ -154,7 +159,7 @@ written report, CoreML export, a 30–50 situation labeled set, formal ablations
 | T13 | Team classification | teams.py: wrap sports TeamClassifier (fit on player crops sampled across the clip, MPS for SigLIP, CPU for UMAP/KMeans), `split_teams(frame, detections) -> team ids`; referees excluded | pipeline/teams.py, tests/test_teams_classifier.py | T10, T12 | `uv run pytest -m slow tests/test_teams_classifier.py` | claude | done |
 | T14 | Offside renderings | render.py: `draw_offside_line(frame, H_p2i, line_x_m, color)` (points (x,0) and (x,W) through H_p2i, clipped to the image) and `render_topdown(xy_m, team_ids, ball_m, line_x_m, highlight_idx)` via sports.annotators.soccer (m→cm here only); tests on a synthetic H | pipeline/render.py, tests/test_render_offside.py | T2 | `uv run pytest tests/test_render_offside.py` | worker | done |
 | T15 | Uncertainty band | uncertainty.py: Monte Carlo over keypoint pixel noise and bbox jitter (calibrate_single on perturbed Keypoints, re-project attacker/defender/ball) → MarginEstimate; choose sigma defaults and BAND_FLOOR_M; tests that std grows with noise and with distance from keypoints | pipeline/uncertainty.py, tests/test_uncertainty.py | T8, T11 | `uv run pytest tests/test_uncertainty.py` | claude | done |
-| T16 | analyze_frame + CLI | analyze.py: `analyze_frame(frame, click_xy, *, direction="auto", restart="open_play", ground_point="bottom_center", keypoints=None) -> AnalysisResult` (calibration, detections, pitch positions, teams, direction, decision, margin, both images); scripts/analyze.py CLI | pipeline/analyze.py, scripts/analyze.py, tests/test_analyze.py | T13, T14, T15 | `uv run pytest -m slow tests/test_analyze.py` | claude | todo |
+| T16 | analyze_frame + CLI | analyze.py: `analyze_frame(frame, click_xy, *, direction="auto", restart="open_play", ground_point="bottom_center", keypoints=None) -> AnalysisResult` (calibration, detections, pitch positions, teams, direction, decision, margin, both images); scripts/analyze.py CLI | pipeline/analyze.py, scripts/analyze.py, tests/test_analyze.py | T13, T14, T15 | `uv run pytest -m slow tests/test_analyze.py` | claude | done |
 | T17 | Gradio app | app.py: upload clip → frame slider → click receiver → verdict + frame overlay + top-down + diagnostics (calib status/flags, reproj px, margin ± band); direction override and restart dropdown | app.py | T16 | `uv run pytest` | claude | todo |
 | T18 | Demo situations | You supply 5–6 public clips; build eval/situations.json (clip, kick frame, receiver click, expected call) and scripts/run_examples.py, which runs them and reports agreement | eval/situations.json, scripts/run_examples.py | T16 | `uv run python scripts/run_examples.py` | claude | todo |
 | T19 | README | Pipeline, homography approach and failure modes, uncertainty band, semi-automation as a design choice, limitations, licensing (AGPL/MIT), how to run | README.md | T17, T18 | `uv run pytest` | claude | todo |
@@ -178,3 +183,4 @@ Status values: todo / in-progress / done / blocked
 - 2026-12-10 T9 done (worker): draw_calibration_overlay: magenta pitch edges, inlier/outlier keypoints, status banner; 6 tests
 - 2026-12-10 T10 done (claude): detectors + inspect script; fixed pitch geometry to real 105x68 markings (library default not to scale); RANSAC 5→10 px, KP_SIGMA_PX 2→3; all 6 samples OK at 1.3–4.6 px
 - 2026-12-10 T13 done (claude): split_by_colour default + TeamSplitter (SigLIP, per clip); slow test fits on one match
+- 2026-12-10 T16 done (claude): analyze_frame + CLI; ~0.2 s per analysis on MPS (200 MC samples); 5 slow tests
