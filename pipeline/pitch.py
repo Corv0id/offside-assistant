@@ -19,3 +19,11 @@ CONFIG = SoccerPitchConfiguration(
 PITCH_LENGTH_M: float = CONFIG.length / 100.0
 PITCH_WIDTH_M: float = CONFIG.width / 100.0
 VERTICES_M: np.ndarray = np.asarray(CONFIG.vertices, dtype=np.float64) / 100.0
+
+# The keypoint dataset labels vertices 10, 11, 18, 19 where the penalty arc meets the penalty-area front edge (a painted
+# intersection), not at the goal-area width as the library places them. Held-out residuals on the samples drop from
+# 15-40 px to 3-8 px with this. They stay on the same front edge, so drawn pitch lines are unchanged.
+_ARC_HALF_CHORD_M = float(np.sqrt((CONFIG.centre_circle_radius / 100.0) ** 2
+                                  - ((CONFIG.penalty_box_length - CONFIG.penalty_spot_distance) / 100.0) ** 2))
+VERTICES_M[[10, 18], 1] = PITCH_WIDTH_M / 2 - _ARC_HALF_CHORD_M
+VERTICES_M[[11, 19], 1] = PITCH_WIDTH_M / 2 + _ARC_HALF_CHORD_M
