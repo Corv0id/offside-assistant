@@ -82,3 +82,16 @@ def test_no_grass_means_no_judgement():
 def test_threshold_is_a_module_constant(monkeypatch):
     monkeypatch.setattr(calibrate, "MAX_LINE_DIST", 1e9)
     assert calibrate_single(painted(H_VIEW), keypoints_for(shifted(H_VIEW, 60, 25))).status is CalibStatus.OK
+
+
+def test_landmarks_outside_the_frame_are_used():
+    """Corners beyond the image edge (placed by extending visible lines) still calibrate and pass the line check."""
+    kps = keypoints_for(H_VIEW)
+    xy = pitch_to_image(H_VIEW, VERTICES_M)
+    outside = (xy[:, 0] < 0) | (xy[:, 0] >= SHAPE[1]) | (xy[:, 1] < 0) | (xy[:, 1] >= SHAPE[0])
+    use = [i for i in range(32) if VERTICES_M[i, 0] <= 60]
+    conf = np.where(np.isin(np.arange(32), use), 1.0, 0.0)
+    assert (outside & (conf > 0)).any()  # some of the used landmarks are off-frame
+    c = calibrate_single(painted(H_VIEW), Keypoints(xy=xy, conf=conf))
+    assert c.status is CalibStatus.OK
+    assert c.inlier_mask[outside & (conf > 0)].all()

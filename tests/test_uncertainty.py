@@ -96,3 +96,17 @@ def test_tolerance_from():
     assert tolerance_from(MarginEstimate(0.3, 0.2, 100)) == pytest.approx(0.4)
     assert tolerance_from(MarginEstimate(0.3, 0.01, 100)) == BAND_FLOOR_M
     assert tolerance_from(MarginEstimate(0.3, float("nan"), 1)) == float("inf")
+
+
+def test_off_frame_landmarks_widen_the_band():
+    """The same landmarks, once seen inside a wide frame and once with part of them beyond a narrower frame's edge."""
+    attacker, defenders, ball = situation(14.0, 14.5)
+    kps = keypoints()
+    off = kps.xy[PENALTY_AREA_KPS][:, 0] >= 400  # these landmarks fall outside a 400 px wide frame
+    assert 0 < off.sum() < len(PENALTY_AREA_KPS) - 3
+    wide = estimate_margin(FRAME, kps, attacker, defenders, ball, -1, PITCH_LENGTH_M, n_samples=150, seed=4,
+                           box_sigma_px=0.0)
+    narrow = estimate_margin(FRAME[:, :400], kps, attacker, defenders, ball, -1, PITCH_LENGTH_M, n_samples=150,
+                             seed=4, box_sigma_px=0.0)
+    assert narrow.n_valid == wide.n_valid == 150
+    assert narrow.std_m > 1.3 * wide.std_m

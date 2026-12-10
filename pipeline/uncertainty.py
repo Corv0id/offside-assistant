@@ -18,6 +18,7 @@ from pipeline.types import Keypoints, MarginEstimate
 logger = logging.getLogger(__name__)
 
 KP_SIGMA_PX = 3.0  # keypoint noise per coordinate; ~2.8 px RANSAC-inlier residual on the samples (T10)
+OFF_FRAME_SIGMA_FACTOR = 3.0  # landmarks placed outside the frame (extrapolated from visible lines) are less precise
 BOX_SIGMA_PX = 2.0  # bounding-box edge jitter of the player/ball detector, per coordinate
 N_SAMPLES = 200
 BAND_FLOOR_M = 0.10  # never call a margin decisive below 10 cm, whatever the spread says
@@ -56,12 +57,16 @@ def estimate_margin(
     defender_boxes = np.asarray(defender_boxes, dtype=np.float64).reshape(-1, 4)
     ball = None if ball_box is None else np.asarray(ball_box, dtype=np.float64).reshape(1, 4)
 
+    h, w = frame.shape[:2]
+    off_frame = (keypoints.xy[:, 0] < 0) | (keypoints.xy[:, 1] < 0) | (keypoints.xy[:, 0] >= w) | (keypoints.xy[:, 1] >= h)
+    kp_sigma = np.where(off_frame, kp_sigma_px * OFF_FRAME_SIGMA_FACTOR, kp_sigma_px)[:, None]
+
     def jitter(boxes: np.ndarray) -> np.ndarray:
         return boxes + rng.normal(0.0, box_sigma_px, boxes.shape) if box_sigma_px > 0 else boxes
 
     margins = []
     for _ in range(n_samples):
-        xy = keypoints.xy + rng.normal(0.0, kp_sigma_px, keypoints.xy.shape) if kp_sigma_px > 0 else keypoints.xy
+        xy = keypoints.xy + rng.normal(0.0, 1.0, keypoints.xy.shape) * kp_sigma if kp_sigma_px > 0 else keypoints.xy
         calib = calibrate_single(frame, Keypoints(xy=xy, conf=keypoints.conf), check_lines=False)
         if calib.H_i2p is None:
             continue

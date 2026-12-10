@@ -2,7 +2,9 @@
 
 Every landmark is a handle on the frame. Drag one to move it; shift-drag moves all of them together; double-click
 removes one; clicking empty space places the landmark chosen in the list (then the list advances to the next unused
-one); arrow keys nudge the last handle by 0.5 px (shift: all). The pitch lines are re-projected live in the browser
+one); arrow keys nudge the last handle by 0.5 px (shift: all). "Zoom out" shows an area around the frame (up to 150%
+of its size on each side) where off-screen landmarks can be placed: drag them until their magenta lines continue the
+painted lines that are visible. It zooms out by itself so that no handle is ever hidden. The pitch lines are re-projected live in the browser
 from a least-squares homography of the current handles, so alignment is visual. On release the browser sends the
 handles to Python (`input` event, `evt.points`), which runs the real calibration and the painted-line check.
 """
@@ -45,9 +47,11 @@ TEMPLATE = """
 <div class="lm" tabindex="0">
   <div class="lm-bar">
     <label>click empty space to place: <select class="lm-sel"></select></label>
+    <label>zoom out (area outside the frame): <input type="range" class="lm-zoom" min="0" max="150" step="5" value="0"/>
+      <span class="lm-zoom-val">0%</span></label>
     <span class="lm-help">drag = move · shift+drag = move all · double-click = remove · arrows = nudge</span>
   </div>
-  <div class="lm-stage"><img class="lm-img" draggable="false"/><svg class="lm-svg"></svg></div>
+  <div class="lm-stage"><svg class="lm-svg"><g class="lm-bg"></g><g class="lm-fg"></g></svg></div>
   <div class="lm-empty">Load a clip or an image first.</div>
 </div>
 """
@@ -56,9 +60,9 @@ CSS = """
 .lm { outline: none; }
 .lm-bar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-bottom: 6px; font-size: 14px; }
 .lm-help { opacity: 0.7; }
-.lm-stage { position: relative; width: 100%; line-height: 0; user-select: none; touch-action: none; }
-.lm-img { width: 100%; height: auto; display: block; }
-.lm-svg { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; overflow: hidden; }
+.lm-stage { width: 100%; line-height: 0; user-select: none; touch-action: none; }
+.lm-svg { display: block; width: 100%; height: auto; cursor: crosshair; background: #262626; }
+.lm-svg .frame { fill: none; stroke: #ffffff; stroke-opacity: 0.6; stroke-dasharray: 6 4; pointer-events: none; }
 .lm-svg .h { cursor: grab; }
 .lm-svg line { stroke: #ff00ff; stroke-opacity: 0.85; pointer-events: none; }
 .lm-svg circle { fill: #ffd400; stroke: #000; }
@@ -70,7 +74,7 @@ CSS = """
 
 JS = r"""
 const SVGNS = 'http://www.w3.org/2000/svg';
-let st = null, pts = {}, drag = null, active = null;
+let st = null, pts = {}, drag = null, active = null, zoom = 0;   // zoom: area shown around the frame, % of its size
 const q = (s) => element.querySelector(s);
 
 function solve(A, b) {               // Gaussian elimination with partial pivoting, A n x n
@@ -124,17 +128,32 @@ function el(tag, attrs) {
   return e;
 }
 
+function margins() { return [Math.round(zoom / 100 * st.w), Math.round(zoom / 100 * st.h)]; }
+
+function zoomToFit() {                  // smallest zoom (5% steps) that shows every handle
+  let need = 0;
+  for (const [x, y] of Object.values(pts)) {
+    need = Math.max(need, -x / st.w, (x - st.w) / st.w, -y / st.h, (y - st.h) / st.h);
+  }
+  if (need > 0) zoom = Math.max(zoom, Math.min(150, Math.ceil((need * 100 + 5) / 5) * 5));
+}
+
 function draw() {
-  const svg = q('.lm-svg');
-  if (!svg || !st) return;
-  svg.setAttribute('viewBox', `0 0 ${st.w} ${st.h}`);
-  svg.setAttribute('preserveAspectRatio', 'none');
-  svg.replaceChildren();
-  const r = Math.max(4, st.w / 160), lw = Math.max(1.5, st.w / 600);
+  const svg = q('.lm-svg'), fg = q('.lm-fg');
+  if (!svg || !fg || !st) return;
+  const [mx, my] = margins();
+  svg.setAttribute('viewBox', `${-mx} ${-my} ${st.w + 2 * mx} ${st.h + 2 * my}`);
+  const slider = q('.lm-zoom'), label = q('.lm-zoom-val');
+  if (slider) slider.value = String(zoom);
+  if (label) label.textContent = `${zoom}%`;
+  fg.replaceChildren();
+  const svgRoot = fg;
+  const viewW = st.w + 2 * mx;           // size handles by the visible area so they stay grabbable when zoomed out
+  const r = Math.max(4, viewW / 160), lw = Math.max(1.5, viewW / 600);
   const H = homography();
   if (H) for (const [a, b] of st.edges) {
     const p = project(H, st.verts[a]), q2 = project(H, st.verts[b]);
-    if (p && q2) svg.appendChild(el('line', {x1: p[0], y1: p[1], x2: q2[0], y2: q2[1], 'stroke-width': lw}));
+    if (p && q2) svgRoot.appendChild(el('line', {x1: p[0], y1: p[1], x2: q2[0], y2: q2[1], 'stroke-width': lw}));
   }
   for (const i of Object.keys(pts)) {
     const [x, y] = pts[i];
@@ -144,7 +163,7 @@ function draw() {
     const t = el('text', {x: x + r * 1.2, y: y - r * 1.2, 'font-size': r * 2.6, 'stroke-width': lw * 1.5});
     t.textContent = i;
     g.appendChild(t);
-    svg.appendChild(g);
+    svgRoot.appendChild(g);
   }
 }
 
@@ -173,8 +192,13 @@ function load() {
   q('.lm-bar').style.display = st ? '' : 'none';
   if (!st) return;
   pts = JSON.parse(JSON.stringify(st.points || {}));
-  const img = q('.lm-img');
-  if (img.getAttribute('src') !== st.img) img.src = st.img;
+  zoomToFit();                                              // never hide a handle that is off the frame
+  const bg = q('.lm-bg');
+  if (bg && bg.dataset.src !== st.img) {                    // build the image layer once per frame, not per redraw
+    bg.replaceChildren(el('image', {href: st.img, x: 0, y: 0, width: st.w, height: st.h}),
+                       el('rect', {class: 'frame', x: 0, y: 0, width: st.w, height: st.h}));
+    bg.dataset.src = st.img;
+  }
   fillSelect();
   draw();
 }
@@ -184,7 +208,8 @@ function toImg(e) {
   const pt = svg.createSVGPoint();
   pt.x = e.clientX; pt.y = e.clientY;
   const p = pt.matrixTransform(svg.getScreenCTM().inverse());
-  return [Math.min(Math.max(p.x, 0), st.w - 1), Math.min(Math.max(p.y, 0), st.h - 1)];
+  const [mx, my] = margins();
+  return [Math.min(Math.max(p.x, -mx), st.w - 1 + mx), Math.min(Math.max(p.y, -my), st.h - 1 + my)];
 }
 
 function send() { trigger('input', {points: pts}); }
@@ -241,6 +266,13 @@ element.addEventListener('keydown', (e) => {
   draw();
   clearTimeout(element._nudge);
   element._nudge = setTimeout(send, 400);
+});
+
+element.addEventListener('input', (e) => {
+  if (!e.target.classList.contains('lm-zoom')) return;
+  zoom = Number(e.target.value);
+  zoomToFit();
+  draw();
 });
 
 watch('value', load);
