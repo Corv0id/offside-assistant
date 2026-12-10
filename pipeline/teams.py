@@ -1,16 +1,28 @@
-"""Goalkeeper team assignment and attack-direction inference.
+"""Team split (SigLIP + UMAP + KMeans), goalkeeper team assignment and attack-direction inference.
 
 Pure numpy helpers. Coordinates are in pitch metres: x along the length
 [0, pitch_length] (goal lines at x=0 and x=pitch_length), y across. Team ids
 are ints 0 or 1.
 """
 
+import logging
+
 import numpy as np
 
+from pipeline.types import FrameDetections
+
+logger = logging.getLogger(__name__)
+
 __all__ = [
+    "NO_TEAM",
+    "TeamSplitter",
     "assign_goalkeepers",
     "infer_attack_direction",
+    "player_crops",
+    "split_by_colour",
 ]
+
+NO_TEAM = -1  # team id for referees, goalkeepers (assigned later from pitch positions) and the ball
 
 
 def assign_goalkeepers(
@@ -98,3 +110,93 @@ def infer_attack_direction(
     mean_x = outfield[:, 0].mean()
     d = 1 if mean_x > half else -1
     return (d, "defending_team_mean_x")
+
+
+MIN_FIT_CROPS = 20  # UMAP needs more samples than its 15 neighbours; sample crops from several frames
+
+
+def player_crops(frame: np.ndarray, boxes: np.ndarray) -> list[np.ndarray]:
+    """BGR crops of each xyxy box, clipped to the frame."""
+    h, w = frame.shape[:2]
+    crops = []
+    for x1, y1, x2, y2 in np.asarray(boxes, dtype=np.float64).reshape(-1, 4):
+        x1, x2 = int(max(0, np.floor(x1))), int(min(w, np.ceil(x2)))
+        y1, y2 = int(max(0, np.floor(y1))), int(min(h, np.ceil(y2)))
+        crops.append(frame[y1:y2, x1:x2])
+    return crops
+
+
+class TeamSplitter:
+    """Wraps sports' TeamClassifier: SigLIP embeddings on MPS, UMAP + KMeans on CPU, fixed seeds.
+
+    Fit once per clip on outfield-player crops sampled across frames, then predict per frame. Cluster ids are
+    arbitrary (0/1 may swap between fits); callers relate teams to the clicked attacker, never to a colour.
+    """
+
+    def __init__(self, device: str | None = None):
+        import umap
+        from sklearn.cluster import KMeans
+        from sports.common.team import TeamClassifier
+
+        from pipeline.device import get_device
+
+        self._clf = TeamClassifier(device=device or get_device())
+        self._clf.reducer = umap.UMAP(n_components=3, random_state=0)
+        self._clf.cluster_model = KMeans(n_clusters=2, n_init=10, random_state=0)
+        self.fitted = False
+
+    def fit(self, frames: list[np.ndarray], detections: list[FrameDetections]) -> None:
+        crops = [
+            crop
+            for frame, det in zip(frames, detections)
+            for crop in player_crops(frame, _class_boxes(det, "player"))
+            if crop.size
+        ]
+        if len(crops) < MIN_FIT_CROPS:
+            raise ValueError(f"need at least {MIN_FIT_CROPS} player crops to fit teams, got {len(crops)}")
+        logger.info("fitting team classifier on %d crops", len(crops))
+        self._clf.fit(crops)
+        self.fitted = True
+
+    def predict(self, frame: np.ndarray, detections: FrameDetections) -> np.ndarray:
+        """(N,) team id per detection: 0/1 for outfield players, NO_TEAM for everything else."""
+        if not self.fitted:
+            raise RuntimeError("TeamSplitter.fit must be called before predict")
+        ids = np.full(len(detections.classes), NO_TEAM, dtype=np.int64)
+        is_player = np.array([c == "player" for c in detections.classes], dtype=bool)
+        if not is_player.any():
+            return ids
+        crops = player_crops(frame, detections.boxes[is_player])
+        ok = np.array([c.size > 0 for c in crops], dtype=bool)
+        player_ids = np.full(len(crops), NO_TEAM, dtype=np.int64)
+        if ok.any():
+            player_ids[ok] = self._clf.predict([c for c, keep in zip(crops, ok) if keep]).astype(np.int64)
+        ids[is_player] = player_ids
+        return ids
+
+
+def split_by_colour(frame: np.ndarray, detections: FrameDetections) -> np.ndarray:
+    """Single-frame fallback when there are too few crops to fit TeamSplitter: 2-means on shirt colour (Lab).
+
+    Same output contract as TeamSplitter.predict.
+    """
+    import cv2
+    from sklearn.cluster import KMeans
+
+    ids = np.full(len(detections.classes), NO_TEAM, dtype=np.int64)
+    is_player = np.array([c == "player" for c in detections.classes], dtype=bool)
+    if is_player.sum() < 2:
+        return ids
+    colours = []
+    for crop in player_crops(frame, detections.boxes[is_player]):
+        h, w = crop.shape[:2]
+        shirt = crop[int(0.2 * h) : max(int(0.45 * h), int(0.2 * h) + 1), w // 4 : max(3 * w // 4, w // 4 + 1)]
+        lab = cv2.cvtColor(shirt, cv2.COLOR_BGR2LAB) if shirt.size else np.zeros((1, 1, 3), np.uint8)
+        colours.append(lab.reshape(-1, 3).mean(axis=0))
+    ids[is_player] = KMeans(n_clusters=2, n_init=10, random_state=0).fit_predict(np.array(colours))
+    return ids
+
+
+def _class_boxes(det: FrameDetections, name: str) -> np.ndarray:
+    keep = np.array([c == name for c in det.classes], dtype=bool)
+    return det.boxes[keep] if keep.any() else np.empty((0, 4))
