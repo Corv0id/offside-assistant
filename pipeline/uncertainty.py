@@ -62,7 +62,7 @@ def estimate_margin(
     margins = []
     for _ in range(n_samples):
         xy = keypoints.xy + rng.normal(0.0, kp_sigma_px, keypoints.xy.shape) if kp_sigma_px > 0 else keypoints.xy
-        calib = calibrate_single(frame, Keypoints(xy=xy, conf=keypoints.conf))
+        calib = calibrate_single(frame, Keypoints(xy=xy, conf=keypoints.conf), check_lines=False)
         if calib.H_i2p is None:
             continue
         attacker_m = image_to_pitch(calib.H_i2p, to_ground(jitter(attacker_box)))[0]

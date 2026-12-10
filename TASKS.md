@@ -72,7 +72,7 @@ written report, CoreML export, a 30–50 situation labeled set, formal ablations
       H_p2i: np.ndarray | None; H_i2p: np.ndarray | None
       status: CalibStatus
       flags: tuple[str, ...]      # subset of: few_points, near_collinear, clustered, ill_conditioned,
-                                  # high_reproj, cut, smoothed
+                                  # high_reproj, line_mismatch, cut, smoothed
       keypoints: Keypoints        # the input that produced this calibration
       inlier_mask: np.ndarray     # (32,) bool
       reproj_error_px: float      # mean over inliers; nan if none
@@ -117,6 +117,12 @@ written report, CoreML export, a 30–50 situation labeled set, formal ablations
   calibration, detections, pitch_xy, team_ids, receiver_idx, defender_idx, attack_dir, direction_basis, margin, tolerance_m,
   frame_image, calibration_image, topdown_image). The receiver is the nearest "player"-class box. Defenders are the players
   and keepers of the other team. `second_last_defender_idx` is rewritten to index into detections. CLI: `scripts/analyze.py`.
+- Line check (T22, settled): `line_distance(frame, H_p2i)` is the median distance from projected pitch edges (on the grass
+  mask) to painted-line pixels (white top-hat inside the grass), in thousandths of the image width. Above
+  `MAX_LINE_DIST=9` the result is `line_mismatch` and FAILED; with fewer than 50 samples on the grass it returns nan and the
+  check is skipped. Samples score 1.0–5.5 and the wrong auto calibrations on the user clips 13–32.
+  `calibrate_single(..., check_lines=False)` is used by the Monte Carlo resamples. Pitch vertices 10/11/18/19 sit at the
+  penalty-arc intersections (as the dataset labels them; held-out residual 15–40 px → 3–8 px).
 - Offside rules (offside.py, `decide_offside(attacker_xy, ball_xy | None, defenders_xy (M,2), attack_dir: int,
   pitch_length: float, restart: str = "open_play", tolerance_m: float = 0.0) -> OffsideDecision`):
   1. `depth(x) = x if attack_dir == +1 else pitch_length - x` (larger = nearer the opponents' goal line).
@@ -165,7 +171,7 @@ written report, CoreML export, a 30–50 situation labeled set, formal ablations
 | T19 | README | Pipeline, homography approach and failure modes, uncertainty band, semi-automation as a design choice, limitations, licensing (AGPL/MIT), how to run | README.md | T17, T18 | `uv run pytest` | claude | todo |
 | T20 | Landmark names + manual keypoints | landmarks.py: `LANDMARK_NAMES` (32 readable names in VERTICES_M order), `landmark_diagram() -> BGR image` (top-down pitch with each vertex numbered), `with_manual_points(base: Keypoints or None, points: dict[int, (x,y)], removed: set[int]) -> Keypoints` (manual conf 1.0, removed conf 0, else base or conf 0) | pipeline/landmarks.py, tests/test_landmarks.py | T14 | `uv run pytest tests/test_landmarks.py` | worker | in-progress |
 | T21 | Manual calibration in the app | App: auto keypoints are pre-filled and drawn numbered on the kick frame. A "calibrate" mode with a landmark dropdown lets the user click to place or move a landmark and delete wrong ones. Analysis uses the edited keypoints. Manual points use a click-noise sigma in the uncertainty band. Annotation line records the manual points | app.py, pipeline/uncertainty.py | T17, T20 | `uv run pytest` | claude | todo |
-| T22 | Line-marking check | calibrate.py: project the pitch edges through H, sample points along them, and measure the fraction that lands on white line pixels (HSV mask + tolerance). Below a threshold, add flag `line_mismatch` and treat the fit as failed. A "consistent but wrong" auto calibration (as on all 6 user clips) must be reported, not shown as OK | pipeline/calibrate.py, tests/test_calibrate_lines.py | T8 | `uv run pytest tests/test_calibrate_lines.py` | claude | in-progress |
+| T22 | Line-marking check | calibrate.py: project the pitch edges through H, sample points along them, and measure the fraction that lands on white line pixels (HSV mask + tolerance). Below a threshold, add flag `line_mismatch` and treat the fit as failed. A "consistent but wrong" auto calibration (as on all 6 user clips) must be reported, not shown as OK | pipeline/calibrate.py, tests/test_calibrate_lines.py | T8 | `uv run pytest tests/test_calibrate_lines.py` | claude | done |
 | T23 | Robust attack direction | Auto direction fails when the detector labels two goalkeepers in one box: both go to the same team, so both teams "attack" the same way. Make it consistent (the two teams attack opposite ways; at most one keeper per team when in different halves; prefer the keeper nearest a goal line) and show the basis in the UI | pipeline/teams.py, pipeline/analyze.py, tests/test_teams.py | T16 | `uv run pytest tests/test_teams.py` | claude | todo |
 
 Status values: todo / in-progress / done / blocked
@@ -190,3 +196,5 @@ Status values: todo / in-progress / done / blocked
 - 2026-12-10 T16 done (claude): analyze_frame + CLI; ~0.2 s per analysis on MPS (200 MC samples); 5 slow tests
 - 2026-12-10 T17 done (claude): Gradio app (clip/still, frame slider, click receiver, verdict + overlays + diagnostics, annotation line); colour team split by default
 - 2026-12-10 finding: pitch keypoint model does not generalize to the user's 6 clips (other leagues, 360–480p): it confuses the penalty arc with the centre circle and the goal area with the penalty area, giving consistent-but-wrong homographies (reproj 2–3 px, status ok). Added T20–T22 (manual calibration + line check) before T18; T23 for the direction heuristic
+- 2026-12-10 T22 done (claude): line_mismatch check; all 6 user-clip auto calibrations now FAILED (were wrongly OK); samples stay OK
+- 2026-12-10 pitch: vertices 10/11/18/19 moved to the penalty-arc intersections (inliers 78%→92% on samples)

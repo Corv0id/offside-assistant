@@ -11,6 +11,12 @@ from pipeline.types import CalibStatus, Keypoints
 SHAPE = (1080, 1920, 3)
 
 
+@pytest.fixture(autouse=True)
+def no_line_check(monkeypatch):
+    """These synthetic frames have no painted lines; the line check is covered in test_calibrate_lines.py."""
+    monkeypatch.setattr(calibrate, "MAX_LINE_DIST", float("inf"))
+
+
 def view_homography(dx: float = 0.0) -> np.ndarray:
     """Broadcast-like view of the left half; dx pans the image horizontally."""
     src = np.float32([[0, 0], [60, 0], [60, 70], [0, 70]])

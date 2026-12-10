@@ -12,7 +12,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-from pipeline.pitch import PITCH_LENGTH_M, PITCH_WIDTH_M, VERTICES_M
+from pipeline.pitch import CONFIG, PITCH_LENGTH_M, PITCH_WIDTH_M, VERTICES_M
 from pipeline.project import pitch_to_image
 from pipeline.types import CalibStatus, Calibration, Keypoints
 
@@ -47,6 +47,10 @@ HIST_CORR_CUT = 0.5
 REPROJ_SPIKE_FACTOR = 3.0
 REPROJ_SPIKE_MIN_PX = 10.0
 SMOOTH_ALPHA = 0.6
+# Line check (T22): median distance from projected pitch lines to painted lines, in thousandths of the image width.
+# Good calibrations on the samples: 1.0-5.5; consistent-but-wrong keypoint labellings on the user clips: 13-32.
+MAX_LINE_DIST = 9.0
+MIN_LINE_SAMPLES = 50  # fewer projected line points on the grass than this: the check cannot judge, so it is skipped
 
 
 def select_correspondences(
@@ -391,6 +395,56 @@ class HomographySmoother:
         return self._state is not None
 
 
+# --- painted-line check --------------------------------------------------------
+
+
+def _edge_samples(step_m: float = 0.5) -> np.ndarray:
+    pts = []
+    for i, j in CONFIG.edges:
+        a, b = VERTICES_M[i - 1], VERTICES_M[j - 1]
+        n = max(2, int(np.linalg.norm(b - a) / step_m))
+        pts.append(a + (b - a) * np.linspace(0.0, 1.0, n)[:, None])
+    return np.vstack(pts)
+
+
+_EDGE_SAMPLES_M = _edge_samples()
+
+
+def line_distance_map(frame: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """(distance in px to the nearest painted-line pixel, playing-field mask).
+
+    Lines are thin bright unsaturated structures (white top-hat) inside the grass region; the grass mask keeps crowd and
+    advertising boards out.
+    """
+    w = frame.shape[1]
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    grass = ((hsv[..., 0] >= 30) & (hsv[..., 0] <= 90) & (hsv[..., 1] >= 50)).astype(np.uint8)
+    k = max(5, w // 40) | 1
+    field = cv2.morphologyEx(grass, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    kk = max(3, w // 120) | 1
+    tophat = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, cv2.getStructuringElement(cv2.MORPH_RECT, (kk, kk)))
+    white = (tophat > 20) & (hsv[..., 1] < 80) & (field > 0)
+    dist = cv2.distanceTransform((~white).astype(np.uint8), cv2.DIST_L2, 3)
+    return dist, field
+
+
+def line_distance(frame: np.ndarray, H_p2i: np.ndarray) -> float:
+    """Median distance (thousandths of image width) from projected pitch lines on the grass to painted lines.
+
+    nan when fewer than MIN_LINE_SAMPLES projected points fall on the grass (cannot judge; the check passes).
+    """
+    dist, field = line_distance_map(frame)
+    h, w = dist.shape
+    p = pitch_to_image(H_p2i, _EDGE_SAMPLES_M)
+    inside = np.isfinite(p).all(axis=1) & (p[:, 0] >= 0) & (p[:, 0] < w) & (p[:, 1] >= 0) & (p[:, 1] < h)
+    q = p[inside].astype(int)
+    q = q[field[q[:, 1], q[:, 0]] > 0]
+    if len(q) < MIN_LINE_SAMPLES:
+        return float("nan")
+    return float(np.median(dist[q[:, 1], q[:, 0]]) / w * 1000.0)
+
+
 # --- orchestration -----------------------------------------------------------
 logger = logging.getLogger(__name__)
 
@@ -407,8 +461,9 @@ class _Fit:
     pitch_pts: np.ndarray
 
 
-def _fit_and_check(image_shape: tuple[int, ...], keypoints: Keypoints) -> _Fit:
-    """select -> min points -> geometry -> RANSAC fit -> conditioning -> reprojection."""
+def _fit_and_check(frame: np.ndarray, keypoints: Keypoints, check_lines: bool = True) -> _Fit:
+    """select -> min points -> geometry -> RANSAC fit -> conditioning -> reprojection -> painted-line check."""
+    image_shape = frame.shape
     img_pts, pitch_pts, mask = select_correspondences(keypoints)
     no_inliers = np.zeros(len(mask), dtype=bool)
 
@@ -432,6 +487,8 @@ def _fit_and_check(image_shape: tuple[int, ...], keypoints: Keypoints) -> _Fit:
         return failed("ill_conditioned", inliers=full_inliers, reproj=reproj)
     if reproj > MAX_REPROJ_PX:
         return failed("high_reproj", inliers=full_inliers, reproj=reproj)
+    if check_lines and line_distance(frame, H_p2i) > MAX_LINE_DIST:
+        return failed("line_mismatch", inliers=full_inliers, reproj=reproj)
     return _Fit(H_p2i, (), full_inliers, reproj, img_pts, pitch_pts)
 
 
@@ -447,9 +504,12 @@ def _reproj_on_inliers(H_p2i: np.ndarray, keypoints: Keypoints, inlier_mask: np.
     return float(np.linalg.norm(proj - keypoints.xy[inlier_mask], axis=1).mean())
 
 
-def calibrate_single(frame: np.ndarray, keypoints: Keypoints) -> Calibration:
-    """Stateless calibration of one frame: OK or FAILED, no history, no smoothing."""
-    fit = _fit_and_check(frame.shape, keypoints)
+def calibrate_single(frame: np.ndarray, keypoints: Keypoints, check_lines: bool = True) -> Calibration:
+    """Stateless calibration of one frame: OK or FAILED, no history, no smoothing.
+
+    check_lines=False skips the painted-line check (used for Monte Carlo resamples of an already-checked calibration).
+    """
+    fit = _fit_and_check(frame, keypoints, check_lines)
     if fit.H_p2i is None:
         return Calibration(None, None, CalibStatus.FAILED, fit.flags, keypoints, fit.inlier_mask, fit.reproj_px)
     return Calibration(
@@ -476,7 +536,7 @@ class Calibrator:
         self._reproj_history: deque[float] = deque(maxlen=REPROJ_HISTORY)
 
     def calibrate(self, frame: np.ndarray, keypoints: Keypoints) -> Calibration:
-        fit = _fit_and_check(frame.shape, keypoints)
+        fit = _fit_and_check(frame, keypoints)
         median = float(np.median(self._reproj_history)) if self._reproj_history else None
         cut = is_cut(self._prev_frame, frame, self._last_good, fit.img_pts, fit.pitch_pts, median)
         self._prev_frame = frame
