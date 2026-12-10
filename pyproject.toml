@@ -9,6 +9,7 @@ dependencies = [
     "numpy>=2.5.5",
     "opencv-python>=5.1.0.95",
     "scikit-learn>=1.10.0",
+    "shapely>=2.2.0",
     "sports",
     "supervision>=0.33.1",
     "torch>=2.15.0",

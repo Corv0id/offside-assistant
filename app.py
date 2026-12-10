@@ -100,6 +100,10 @@ def calibration_status(frame: np.ndarray, kps: Keypoints, confirmed: bool = Fals
                          "check that the magenta lines sit on them")
         return (f"✅ Calibration OK: {n - len(bad)} of {n} landmarks used, {calib.reproj_error_px:.1f} px, {lines}. "
                 f"Switch to *{MODE_RECEIVER}*.{note}")
+    if calib.flags == ("line_mismatch",):
+        return (f"⚠️ The automatic check could not match the pitch lines to the paint (faint lines or unusual grass "
+                f"can cause this). If the magenta lines sit on the white lines, press **✔ landmarks look right**; "
+                f"otherwise drag the handles onto the painted intersections.{note}")
     return (f"⚠️ Calibration failed ({', '.join(calib.flags)}) with {n} landmarks. Drag the handles onto the painted "
             f"intersections until the magenta lines sit on the white lines (at least 4, spread out).{note}")
 
@@ -151,6 +155,17 @@ def on_reset(frame, auto):
     if frame is None:
         return {}, {}, [], ""
     return landmark_editor.editor_value(frame, auto), {}, [], calibration_status(frame, auto)
+
+
+def on_confirm(frame, auto, manual, removed):
+    """The shown landmarks are right: freeze them as user-confirmed (the line check then only advises)."""
+    if frame is None:
+        return {}, {}, [], ""
+    kps = current_keypoints(auto, manual, removed)
+    manual = {str(i): [float(x), float(y)] for i, (x, y) in enumerate(kps.xy) if kps.conf[i] >= KP_CONF_THRESHOLD}
+    kps = current_keypoints(auto, manual, ALL_LANDMARKS)
+    editor = landmark_editor.editor_value(frame, kps, outliers(kps, calibrate_single(frame, kps, check_lines=False)))
+    return editor, manual, ALL_LANDMARKS, calibration_status(frame, kps, confirmed=True)
 
 
 def on_clear(frame, auto):
@@ -235,6 +250,7 @@ def build() -> gr.Blocks:
                 still = gr.Image(label="…or a still frame", type="numpy", sources=["upload"])
                 slider = gr.Slider(label="kick frame", visible=False)
                 mode = gr.Radio([MODE_CALIBRATE, MODE_RECEIVER], value=MODE_CALIBRATE, label="step")
+                confirm_btn = gr.Button("✔ landmarks look right", size="sm", variant="primary")
                 with gr.Row():
                     reset_btn = gr.Button("reset to detected landmarks", size="sm")
                     clear_btn = gr.Button("clear all landmarks", size="sm")
@@ -263,6 +279,8 @@ def build() -> gr.Blocks:
         editor.input(on_editor_input, [frame_state, auto_state], [editor, manual_state, removed_state, calib_status])
         reset_btn.click(on_reset, [frame_state, auto_state], [editor, manual_state, removed_state, calib_status])
         clear_btn.click(on_clear, [frame_state, auto_state], [editor, manual_state, removed_state, calib_status])
+        confirm_btn.click(on_confirm, [frame_state, auto_state, manual_state, removed_state],
+                          [editor, manual_state, removed_state, calib_status])
         mode.change(on_mode, [mode, frame_state, auto_state, manual_state, removed_state], [editor, frame_view])
         frame_view.select(
             on_receiver,

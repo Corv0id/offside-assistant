@@ -123,6 +123,15 @@ written report, CoreML export, a 30–50 situation labeled set, formal ablations
   check is skipped. Samples score 1.0–5.5 and the wrong auto calibrations on the user clips 13–32.
   `calibrate_single(..., check_lines=False)` is used by the Monte Carlo resamples. Pitch vertices 10/11/18/19 sit at the
   penalty-arc intersections (as the dataset labels them; held-out residual 15–40 px → 3–8 px).
+- Pitch landmarks (2026-12-10, settled): default source is PnLCalib (`pipeline/pnlcalib.py`, `PnLCalibDetector.detect(frame)
+  -> Keypoints`). Two HRNetv2 models trained on SoccerNet-Calibration (+WC14/TSWC) solve a full camera, and our 32
+  landmarks are projected through its ground-plane homography (kept if in front of the camera and within 25% of the frame
+  outside it). About 0.25 s per frame on MPS. Fallback is the YOLO pitch model when the weights are missing, or
+  OFFSIDE_PITCH_MODEL=yolo. Licences: PnLCalib code (vendored inference subset in `third_party/pnlcalib`) is GPL-2.0-or-later,
+  compatible with this AGPL project; weights `models/pnlcalib/SV_kp`, `SV_lines` (~265 MB each) are CC BY 4.0, so cite
+  Gutiérrez-Pérez & Agudo (CVPR 2024 / arXiv 2404.08401). Adds dependency `shapely`. On the user's clips it calibrates 4/6
+  frames automatically (old model: 0/6). Clip 4 is correct but the line check cannot confirm it (faint lines), so the app
+  has a "✔ landmarks look right" confirm button. Clips 2 (teal pitch) and 3 still need manual landmarks.
 - Offside rules (offside.py, `decide_offside(attacker_xy, ball_xy | None, defenders_xy (M,2), attack_dir: int,
   pitch_length: float, restart: str = "open_play", tolerance_m: float = 0.0) -> OffsideDecision`):
   1. `depth(x) = x if attack_dir == +1 else pitch_length - x` (larger = nearer the opponents' goal line).
@@ -203,3 +212,4 @@ Status values: todo / in-progress / done / blocked
 - 2026-12-10 T21 follow-up (claude): draggable landmark editor (gr.HTML + JS: drag, shift-drag all, click to place, double-click to remove, arrow nudge, live in-browser homography). RANSAC-rejected handles come back red and are named in the status. Fixed a slider-reset crash, turned off Gradio/HF telemetry, and scaled the verdict banner. Verified end to end in headless Chromium (load, clear, place 8, drag, receiver click)
 - 2026-12-10 editor: zoom-out slider (0–150% around the frame) so off-screen landmarks can be placed by extending visible lines. It auto-zooms so no handle is hidden, and handle size follows the zoom. In the uncertainty band, off-frame landmarks get 3x keypoint sigma (OFF_FRAME_SIGMA_FACTOR). Browser-verified: clip 5 near corner flag at (962,414) on a 640 px frame gives 9/9 landmarks, 1.0 px
 - 2026-12-10 decisions (claude), from 4 user annotations: (1) user-edited landmarks make the line check advisory (it falsely failed 3/4 correct manual calibrations on faint or teal pitches); (2) direction is chosen relative to the screen ('attackers play towards the right/left of the screen'), converted with the calibration (fixes the +1/x=105 confusion when the landmarks are on the left goal); (3) ball detections on painted spots are ignored (clip 4: the penalty spot was the 'ball'); (4) agnostic NMS removes referee-as-player duplicates; (5) colour split: a small third colour group far from both teams becomes NO_TEAM (keeper or referee), and any such player inside the defended penalty area is the keeper; (6) a keeper out of view (defended goal off-frame, no candidate in the box) is assumed on the goal line; (7) body-extent noise 0.2 m per player in the MC; (8) the UI shows P(offside) for too-close calls. eval: clip 3, 4 ✓; clip 1 too close (P offside 86%) vs offside; clip 2 too close vs onside, direction to confirm
+- 2026-12-10 PnLCalib integrated as default landmark source (auto calibration 0/6 → 4/6 user clips); confirm button; fetch script downloads its weights

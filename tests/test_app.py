@@ -99,3 +99,11 @@ def test_misplaced_landmark_is_reported_as_outlier():
     assert app.outliers(kps, app.calibrate_single(frame, kps)) == [7]
     status = app.calibration_status(frame, kps)
     assert status.startswith("✅") and "7 of 8 landmarks used" in status and "Landmark 7 does not fit" in status
+
+
+def test_confirm_freezes_the_shown_landmarks():
+    frame = np.zeros((48, 64, 3), np.uint8)
+    value, manual, removed, _ = app.on_confirm(frame, _keypoints(), {}, [])
+    assert sorted(manual) == ["0", "1", "2"] and removed == list(range(32))
+    assert sorted(value["points"]) == ["0", "1", "2"]
+    assert app.user_confirmed(manual, removed)

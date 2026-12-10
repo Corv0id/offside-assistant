@@ -49,13 +49,22 @@ class AnalysisResult:
 
 
 class Detectors:
-    """Lazily loaded model pair so tests and the app can share or inject them."""
+    """Model pair shared by the CLI, app and tests.
+
+    Pitch landmarks come from PnLCalib (trained on many broadcasts) when its weights are present, else from the
+    YOLO pitch-keypoint model; OFFSIDE_PITCH_MODEL=yolo|pnlcalib forces one.
+    """
 
     def __init__(self):
+        import os
+
+        from pipeline import pnlcalib
         from pipeline.detect import PitchKeypointDetector, PlayerDetector
 
         self.players = PlayerDetector()
-        self.pitch = PitchKeypointDetector()
+        choice = os.environ.get("OFFSIDE_PITCH_MODEL", "pnlcalib" if pnlcalib.available() else "yolo")
+        self.pitch = pnlcalib.PnLCalibDetector() if choice == "pnlcalib" else PitchKeypointDetector()
+        logger.info("pitch landmarks: %s", type(self.pitch).__name__)
 
 
 def analyze_frame(
