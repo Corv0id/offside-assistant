@@ -58,3 +58,4 @@ class MarginEstimate:
     mean_m: float
     std_m: float
     n_valid: int
+    p_beyond: float = float("nan")  # fraction of samples with the attacker beyond the line (margin > 0)

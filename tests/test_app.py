@@ -9,7 +9,7 @@ def test_build_ui():
 
 
 def test_direction_choices_map_to_pipeline_values():
-    assert sorted(map(str, app.DIRECTIONS.values())) == ["-1", "1", "auto"]
+    assert sorted(app.DIRECTIONS.values()) == ["auto", "screen_left", "screen_right"]
 
 
 def test_video_helpers(tmp_path):

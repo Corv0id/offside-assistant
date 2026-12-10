@@ -36,7 +36,9 @@ class PlayerDetector:
 
     def detect(self, frame: np.ndarray) -> FrameDetections:
         """Detections on a BGR frame; classes are the model's names (player, goalkeeper, referee, ball)."""
-        result = self.model.predict(frame, conf=self.conf, imgsz=self.imgsz, device=self.device, verbose=False)[0]
+        # agnostic NMS: one box, one class (the model otherwise reports a referee also as a "player", who then joins a team)
+        result = self.model.predict(frame, conf=self.conf, imgsz=self.imgsz, device=self.device, verbose=False,
+                                    agnostic_nms=True)[0]
         boxes = result.boxes
         names = result.names
         return FrameDetections(

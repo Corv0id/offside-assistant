@@ -36,6 +36,7 @@ def main() -> int:
     detectors = None
     agree = judged = 0
     print(f"{'clip':<22}{'expected':<28}{'verdict':<20}{'margin':>14}  calibration")
+    print("(the band includes keypoint, detector-box and ~0.2 m body-extent uncertainty)")
     for s in situations:
         expected = "/".join(s["expected"])
         if s.get("kick_frame") is None or s.get("click") is None or not s.get("landmarks"):
@@ -49,11 +50,14 @@ def main() -> int:
         landmarks = {int(i): tuple(xy) for i, xy in s["landmarks"].items()}
         keypoints = with_manual_points(None, landmarks)
         r = analyze_frame(frame, tuple(s["click"]), direction=s.get("direction", "auto"),
-                          restart=s.get("restart", "open_play"), keypoints=keypoints, detectors=detectors)
+                          restart=s.get("restart", "open_play"), keypoints=keypoints, detectors=detectors,
+                          check_lines=False)  # landmarks confirmed by a person
         verdict = r.decision.verdict.value
         judged += 1
         agree += verdict in s["expected"]
         margin = "" if r.decision.margin_m is None else f"{r.decision.margin_m:+.2f}±{r.tolerance_m:.2f} m"
+        if verdict == "too_close_to_call" and r.margin is not None and r.margin.n_valid:
+            margin += f" (P offside {r.margin.p_beyond:.0%})"
         mark = "✓" if verdict in s["expected"] else "✗"
         c = r.calibration
         print(f"{s['clip']:<22}{expected:<28}{mark} {verdict:<18}{margin:>14}  {c.status.value} {c.reproj_error_px:.1f}px "

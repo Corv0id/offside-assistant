@@ -8,8 +8,10 @@ import numpy as np
 
 from pipeline.calibrate import calibrate_single
 from pipeline.offside import decide_offside
-from pipeline.pitch import PITCH_LENGTH_M
-from pipeline.project import GROUND_POINTS, image_to_pitch, select_player
+from pipeline.pitch import PITCH_LENGTH_M, PITCH_WIDTH_M, VERTICES_M
+
+PENALTY_AREA_DEPTH_M = 16.5
+from pipeline.project import GROUND_POINTS, image_to_pitch, pitch_to_image, select_player
 from pipeline.render import draw_calibration_overlay, draw_offside_line, render_topdown
 from pipeline.teams import NO_TEAM, assign_goalkeepers, infer_attack_direction, split_by_colour
 from pipeline.types import Calibration, FrameDetections, Keypoints, MarginEstimate, OffsideDecision, Verdict
@@ -68,10 +70,13 @@ def analyze_frame(
     detectors: Detectors | None = None,
     team_ids: np.ndarray | None = None,
     n_samples: int | None = None,
+    check_lines: bool = True,
 ) -> AnalysisResult:
     """Decide whether the player at `click_xy` (pixels) is in an offside position at this frame.
 
-    direction: "auto" (from the defending team's keeper, else its mean x), or +1 / -1 (attack towards x = length / x = 0).
+    direction: "auto" (from the defending team's keeper, else its mean x), "screen_right" / "screen_left" (towards that
+    side of the image, converted with the calibration), or +1 / -1 (attack towards x = length / x = 0).
+    check_lines=False: landmarks confirmed by a person; the painted-line check is advisory and done by the caller.
     keypoints / detections / team_ids: inject precomputed values (e.g. a clip-fitted TeamSplitter's predictions);
     whatever is missing is computed with `detectors` (loaded on demand).
     """
@@ -81,7 +86,7 @@ def analyze_frame(
         detections = detections if detections is not None else detectors.players.detect(frame)
     to_ground = GROUND_POINTS[ground_point]
     classes = np.array(detections.classes)
-    calib = calibrate_single(frame, keypoints)
+    calib = calibrate_single(frame, keypoints, check_lines=check_lines)
 
     is_player = classes == "player"
     is_gk = classes == "goalkeeper"
@@ -117,29 +122,46 @@ def analyze_frame(
         return result(_undecidable(f"calibration failed: {', '.join(calib.flags) or 'unknown'}"))
 
     pitch_xy = image_to_pitch(calib.H_i2p, to_ground(detections.boxes))
-    if is_gk.any():
-        outfield = is_player & (ids != NO_TEAM)
-        if outfield.any():
-            ids[is_gk] = assign_goalkeepers(pitch_xy[is_gk], pitch_xy[outfield], ids[outfield])
     attack_team = ids[receiver]
     if attack_team == NO_TEAM:
-        return result(_undecidable("receiver's team unknown"), pitch_xy)
-    defenders = np.flatnonzero((is_player | is_gk) & (ids != NO_TEAM) & (ids != attack_team))
+        return result(_undecidable("receiver's team unknown (shirt colour matches neither team)"), pitch_xy)
+    # keeper candidates: detected goalkeepers, and players whose shirt matches neither team
+    keeper_candidates = is_gk | (is_player & (ids == NO_TEAM))
 
     if direction == "auto":
-        def_gk = defenders[is_gk[defenders]]
-        def_outfield = defenders[is_player[defenders]]
+        guess = ids.copy()
+        outfield = is_player & (ids != NO_TEAM)
+        if is_gk.any() and outfield.any():
+            guess[is_gk] = assign_goalkeepers(pitch_xy[is_gk], pitch_xy[outfield], ids[outfield])
+        opponents = np.flatnonzero((is_player | is_gk) & (guess != NO_TEAM) & (guess != attack_team))
+        def_gk = opponents[is_gk[opponents]]
         try:
             attack_dir, basis = infer_attack_direction(
-                pitch_xy[def_outfield], pitch_xy[def_gk[0]] if len(def_gk) else None, PITCH_LENGTH_M
+                pitch_xy[opponents[is_player[opponents]]], pitch_xy[def_gk[0]] if len(def_gk) else None, PITCH_LENGTH_M
             )
         except ValueError:
-            return result(_undecidable("no defenders to infer the attack direction"), pitch_xy, defenders)
+            return result(_undecidable("no defenders to infer the attack direction"), pitch_xy)
+    elif direction in SCREEN_DIRECTIONS:
+        attack_dir, basis = screen_to_pitch_direction(calib.H_p2i, frame.shape, direction), f"user ({direction})"
     else:
         attack_dir, basis = int(direction), "user"
 
-    balls = np.flatnonzero(classes == "ball")
-    ball = int(balls[np.argmax(detections.confidences[balls])]) if len(balls) else None
+    # A keeper candidate inside the defended penalty area is the defending keeper; elsewhere it is ignored.
+    goal_x = PITCH_LENGTH_M if attack_dir == 1 else 0.0
+    in_defended_box = np.abs(pitch_xy[:, 0] - goal_x) <= PENALTY_AREA_DEPTH_M
+    ids[keeper_candidates] = NO_TEAM
+    ids[keeper_candidates & in_defended_box] = 1 - attack_team
+    defenders = np.flatnonzero((is_player | is_gk) & (ids != NO_TEAM) & (ids != attack_team))
+
+    notes = []
+    virtual_keeper = None
+    if not (keeper_candidates & in_defended_box).any() and not _visible(calib.H_p2i, frame.shape, (goal_x, PITCH_WIDTH_M / 2)):
+        virtual_keeper = np.array([[goal_x, PITCH_WIDTH_M / 2]])
+        notes.append("goalkeeper out of view: assumed on the goal line")
+
+    ball, skipped = _pick_ball(classes, detections.confidences, pitch_xy)
+    if skipped:
+        notes.append("ball candidate on a painted spot ignored")
 
     margin = estimate_margin(
         frame,
@@ -150,32 +172,80 @@ def analyze_frame(
         attack_dir,
         PITCH_LENGTH_M,
         ground_point=ground_point,
+        fixed_defenders_m=virtual_keeper,
         **({} if n_samples is None else {"n_samples": n_samples}),
     )
     tol = tolerance_from(margin)
+    defenders_xy = pitch_xy[defenders] if virtual_keeper is None else np.vstack([pitch_xy[defenders], virtual_keeper])
     decision = decide_offside(
         pitch_xy[receiver],
         None if ball is None else pitch_xy[ball],
-        pitch_xy[defenders],
+        defenders_xy,
         attack_dir,
         PITCH_LENGTH_M,
         restart=restart,
         tolerance_m=tol,
     )
-    if decision.second_last_defender_idx is not None:
-        decision = _with_detection_index(decision, defenders)
+    decision = _with_detection_index(decision, defenders, tuple(notes))
     return result(decision, pitch_xy, defenders, attack_dir, basis, margin, tol)
+
+
+SCREEN_DIRECTIONS = ("screen_right", "screen_left")
+
+
+def screen_to_pitch_direction(H_p2i: np.ndarray, image_shape: tuple[int, ...], side: str) -> int:
+    """Pitch attack direction (+1 towards x = length) for an attack towards the right/left of the screen.
+
+    Which pitch goal is on the right of the screen depends on how the landmarks were named, so it is read from the
+    calibration: step 1 m along +x from the pitch point under the image centre and see which way it moves on screen.
+    """
+    h, w = image_shape[:2]
+    centre = image_to_pitch(np.linalg.inv(H_p2i), np.array([[w / 2, h / 2]]))[0]
+    a, b = pitch_to_image(H_p2i, np.array([centre, centre + (1.0, 0.0)]))
+    plus_x_is_right = b[0] > a[0]
+    return 1 if plus_x_is_right == (side == "screen_right") else -1
 
 
 def _undecidable(reason: str) -> OffsideDecision:
     return OffsideDecision(Verdict.UNDECIDABLE, None, None, None, None, None, (reason,))
 
 
-def _with_detection_index(decision: OffsideDecision, defenders: np.ndarray) -> OffsideDecision:
-    """decide_offside indexes into the defenders it was given; report the index into detections instead."""
+def _with_detection_index(decision: OffsideDecision, defenders: np.ndarray, notes: tuple[str, ...]) -> OffsideDecision:
+    """decide_offside indexes into the defenders it was given; report the index into detections instead
+    (None for an assumed, unseen keeper), and add the notes to the reasons."""
     from dataclasses import replace
 
-    return replace(decision, second_last_defender_idx=int(defenders[decision.second_last_defender_idx]))
+    i = decision.second_last_defender_idx
+    idx = int(defenders[i]) if i is not None and i < len(defenders) else None
+    return replace(decision, second_last_defender_idx=idx, reasons=decision.reasons + notes)
+
+
+def _visible(H_p2i: np.ndarray, image_shape: tuple[int, ...], pitch_point: tuple[float, float]) -> bool:
+    """Is this pitch point in front of the camera and inside the image?"""
+    h, w = image_shape[:2]
+    x, y = pitch_point
+    if H_p2i[2] @ np.array([x, y, 1.0]) <= 0:
+        return False
+    u, v = pitch_to_image(H_p2i, np.array([[x, y]]))[0]
+    return 0 <= u < w and 0 <= v < h
+
+
+SPOTS_M = np.array([VERTICES_M[8], VERTICES_M[21], [PITCH_LENGTH_M / 2, PITCH_WIDTH_M / 2]])  # penalty + centre spots
+BALL_SPOT_EXCLUSION_M = 1.0
+
+
+def _pick_ball(classes: np.ndarray, confidences: np.ndarray, pitch_xy: np.ndarray) -> tuple[int | None, bool]:
+    """Most confident ball detection that is not a painted spot (the detector mistakes them for the ball).
+
+    Returns (index or None, whether a candidate on a spot was skipped).
+    """
+    balls = np.flatnonzero(classes == "ball")
+    skipped = False
+    for i in balls[np.argsort(-confidences[balls])]:
+        if np.linalg.norm(SPOTS_M - pitch_xy[i], axis=1).min() > BALL_SPOT_EXCLUSION_M:
+            return int(i), skipped
+        skipped = True
+    return None, skipped
 
 
 def _frame_image(frame, calib, decision, detections, receiver, defenders) -> np.ndarray:
@@ -201,7 +271,7 @@ def _topdown(pitch_xy, ids, classes, detections, decision, receiver) -> np.ndarr
     if pitch_xy is None:
         return render_topdown(np.empty((0, 2)), np.empty(0, int), None, None, None)
     people = np.flatnonzero(np.isin(classes, ["player", "goalkeeper", "referee"]))
-    balls = np.flatnonzero(classes == "ball")
-    ball_xy = pitch_xy[balls[np.argmax(detections.confidences[balls])]] if len(balls) else None
+    ball, _ = _pick_ball(classes, detections.confidences, pitch_xy)
+    ball_xy = None if ball is None else pitch_xy[ball]
     highlight = int(np.flatnonzero(people == receiver)[0]) if receiver is not None and receiver in people else None
     return render_topdown(pitch_xy[people], ids[people], ball_xy, decision.offside_line_x_m, highlight)

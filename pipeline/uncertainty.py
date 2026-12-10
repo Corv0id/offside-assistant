@@ -19,7 +19,10 @@ logger = logging.getLogger(__name__)
 
 KP_SIGMA_PX = 3.0  # keypoint noise per coordinate; ~2.8 px RANSAC-inlier residual on the samples (T10)
 OFF_FRAME_SIGMA_FACTOR = 3.0  # landmarks placed outside the frame (extrapolated from visible lines) are less precise
-BOX_SIGMA_PX = 2.0  # bounding-box edge jitter of the player/ball detector, per coordinate
+BOX_SIGMA_PX = 2.0
+# The ground point is the middle of the feet; the law uses the body part nearest the goal line (leading foot, knee,
+# head). Without a pose model that offset is unknown: model it as along-pitch noise per player (stride/lean ~0.2 m).
+BODY_SIGMA_M = 0.2  # bounding-box edge jitter of the player/ball detector, per coordinate
 N_SAMPLES = 200
 BAND_FLOOR_M = 0.10  # never call a margin decisive below 10 cm, whatever the spread says
 
@@ -45,6 +48,8 @@ def estimate_margin(
     box_sigma_px: float = BOX_SIGMA_PX,
     n_samples: int = N_SAMPLES,
     seed: int = 0,
+    fixed_defenders_m: np.ndarray | None = None,
+    body_sigma_m: float = BODY_SIGMA_M,
 ) -> MarginEstimate:
     """Distribution of the offside margin (metres) under keypoint and bounding-box noise.
 
@@ -72,6 +77,12 @@ def estimate_margin(
             continue
         attacker_m = image_to_pitch(calib.H_i2p, to_ground(jitter(attacker_box)))[0]
         defenders_m = image_to_pitch(calib.H_i2p, to_ground(jitter(defender_boxes)))
+        if body_sigma_m > 0:  # unseen body extent, along the pitch length (the axis offside is judged on)
+            attacker_m = attacker_m + (rng.normal(0.0, body_sigma_m), 0.0)
+            defenders_m = defenders_m + np.column_stack([rng.normal(0.0, body_sigma_m, len(defenders_m)),
+                                                         np.zeros(len(defenders_m))])
+        if fixed_defenders_m is not None:  # e.g. a goalkeeper out of view, assumed on the goal line
+            defenders_m = np.vstack([defenders_m, np.asarray(fixed_defenders_m, dtype=np.float64).reshape(-1, 2)])
         ball_m = None if ball is None else image_to_pitch(calib.H_i2p, to_ground(jitter(ball)))[0]
         decision = decide_offside(attacker_m, ball_m, defenders_m, attack_dir, pitch_length)
         if decision.margin_m is not None:
@@ -84,4 +95,4 @@ def estimate_margin(
         return MarginEstimate(mean_m=float("nan"), std_m=float("nan"), n_valid=0)
     values = np.asarray(margins)
     std = float(values.std(ddof=1)) if n_valid > 1 else float("nan")
-    return MarginEstimate(mean_m=float(values.mean()), std_m=std, n_valid=n_valid)
+    return MarginEstimate(mean_m=float(values.mean()), std_m=std, n_valid=n_valid, p_beyond=float((values > 0).mean()))

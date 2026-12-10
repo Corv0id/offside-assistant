@@ -7,7 +7,7 @@ import pytest
 from pipeline.types import CalibStatus, Verdict
 
 SAMPLES = sorted((Path(__file__).resolve().parent.parent / "data" / "samples").glob("*.jpg"))
-pytestmark = pytest.mark.slow
+
 
 
 @pytest.fixture(scope="module")
@@ -30,6 +30,7 @@ def players(det):
     return [i for i, c in enumerate(det.classes) if c == "player"]
 
 
+@pytest.mark.slow
 def test_click_on_each_player_gives_a_decision(detectors, frame):
     from pipeline.analyze import analyze_frame
 
@@ -47,6 +48,7 @@ def test_click_on_each_player_gives_a_decision(detectors, frame):
         assert r.topdown_image.ndim == 3
 
 
+@pytest.mark.slow
 def test_direction_override_mirrors_depth(detectors, frame):
     from pipeline.analyze import analyze_frame
 
@@ -59,6 +61,7 @@ def test_direction_override_mirrors_depth(detectors, frame):
     assert a.decision.margin_m != pytest.approx(b.decision.margin_m)
 
 
+@pytest.mark.slow
 def test_restart_not_applicable(detectors, frame):
     from pipeline.analyze import analyze_frame
 
@@ -68,6 +71,7 @@ def test_restart_not_applicable(detectors, frame):
     assert r.decision.verdict is Verdict.NOT_APPLICABLE
 
 
+@pytest.mark.slow
 def test_click_on_nothing_is_undecidable(detectors, frame):
     from pipeline.analyze import analyze_frame
 
@@ -77,6 +81,7 @@ def test_click_on_nothing_is_undecidable(detectors, frame):
     assert "no outfield player" in r.decision.reasons[0]
 
 
+@pytest.mark.slow
 def test_failed_calibration_is_undecidable(detectors, frame):
     from pipeline.analyze import analyze_frame
     from pipeline.types import Keypoints
@@ -87,3 +92,21 @@ def test_failed_calibration_is_undecidable(detectors, frame):
     assert r.decision.verdict is Verdict.UNDECIDABLE
     assert r.pitch_xy is None
     assert r.calibration.status is CalibStatus.FAILED
+
+
+def test_screen_direction_follows_the_landmark_naming():
+    """The same view, labelled with the left or the right goal's landmarks, gives opposite pitch directions."""
+    import cv2
+
+    from pipeline.analyze import screen_to_pitch_direction
+
+    # +x runs to the right of the screen
+    H = cv2.getPerspectiveTransform(np.float32([[0, 0], [60, 0], [60, 68], [0, 68]]),
+                                    np.float32([[150, 180], [1750, 180], [2400, 1150], [-500, 1150]])).astype(float)
+    shape = (1080, 1920, 3)
+    assert screen_to_pitch_direction(H, shape, "screen_right") == 1
+    assert screen_to_pitch_direction(H, shape, "screen_left") == -1
+    # mirrored labelling: +x runs to the left of the screen
+    M = H @ np.array([[-1.0, 0, 105], [0, 1, 0], [0, 0, 1]])
+    assert screen_to_pitch_direction(M, shape, "screen_right") == -1
+    assert screen_to_pitch_direction(M, shape, "screen_left") == 1

@@ -1,14 +1,263 @@
 [
-  {"clip": "Controversial.mp4", "expected": ["onside"], "note": "user verdict: no offside",
-   "kick_frame": null, "click": null, "direction": "auto", "restart": "open_play", "landmarks": null},
-  {"clip": "Offside Clip 1.mp4", "expected": ["offside"], "note": "user verdict: offside",
-   "kick_frame": null, "click": null, "direction": "auto", "restart": "open_play", "landmarks": null},
-  {"clip": "offside clip 2.mov", "expected": ["onside"], "note": "user verdict: no offside",
-   "kick_frame": null, "click": null, "direction": "auto", "restart": "open_play", "landmarks": null},
-  {"clip": "offside clip 3.mov", "expected": ["onside", "too_close_to_call"], "note": "user verdict: close call (most likely no offside)",
-   "kick_frame": null, "click": null, "direction": "auto", "restart": "open_play", "landmarks": null},
-  {"clip": "offside clip 4.mov", "expected": ["offside"], "note": "user verdict: offside",
-   "kick_frame": null, "click": null, "direction": "auto", "restart": "open_play", "landmarks": null},
-  {"clip": "offside clip 5.mp4", "expected": ["offside"], "note": "user verdict: offside",
-   "kick_frame": null, "click": null, "direction": "auto", "restart": "open_play", "landmarks": null}
+ {
+  "clip": "Controversial.mp4",
+  "expected": [
+   "onside"
+  ],
+  "note": "user verdict: no offside",
+  "kick_frame": null,
+  "click": null,
+  "direction": "auto",
+  "restart": "open_play",
+  "landmarks": null
+ },
+ {
+  "clip": "Offside Clip 1.mp4",
+  "expected": [
+   "offside"
+  ],
+  "note": "user verdict: offside",
+  "kick_frame": 210,
+  "click": [
+   579,
+   208
+  ],
+  "direction": "screen_right",
+  "restart": "open_play",
+  "landmarks": {
+   "13": [
+    -297.4,
+    97.2
+   ],
+   "17": [
+    183.1,
+    96.0
+   ],
+   "18": [
+    258.5,
+    128.0
+   ],
+   "19": [
+    363.2,
+    177.9
+   ],
+   "20": [
+    498.9,
+    240.8
+   ],
+   "21": [
+    383.9,
+    140.3
+   ],
+   "22": [
+    387.3,
+    107.7
+   ],
+   "23": [
+    544.6,
+    161.2
+   ],
+   "24": [
+    305.0,
+    49.5
+   ],
+   "25": [
+    378.7,
+    77.3
+   ],
+   "26": [
+    452.6,
+    101.0
+   ],
+   "27": [
+    623.7,
+    150.8
+   ],
+   "28": [
+    781.1,
+    190.3
+   ]
+  }
+ },
+ {
+  "clip": "offside clip 2.mov",
+  "expected": [
+   "onside"
+  ],
+  "note": "user verdict: no offside; DIRECTION TO CONFIRM (annotated as +1 with left-goal landmarks; assumed attack towards screen left)",
+  "kick_frame": 113,
+  "click": [
+   651,
+   229
+  ],
+  "direction": "screen_left",
+  "restart": "open_play",
+  "landmarks": {
+   "0": [
+    230.9,
+    92.3
+   ],
+   "1": [
+    123.9,
+    122.8
+   ],
+   "2": [
+    15.4,
+    153.8
+   ],
+   "8": [
+    133.3,
+    207.7
+   ],
+   "9": [
+    409.6,
+    150.4
+   ],
+   "10": [
+    315.5,
+    192.4
+   ],
+   "11": [
+    189.3,
+    249.3
+   ],
+   "12": [
+    -14.4,
+    344.2
+   ],
+   "13": [
+    1236.3,
+    138.8
+   ],
+   "14": [
+    1249.0,
+    286.6
+   ]
+  }
+ },
+ {
+  "clip": "offside clip 3.mov",
+  "expected": [
+   "too_close_to_call",
+   "onside"
+  ],
+  "note": "user verdict: close call (most likely no offside); DIRECTION TO CONFIRM (annotated as +1 with left-goal landmarks; assumed attack towards screen left)",
+  "kick_frame": 233,
+  "click": [
+   315,
+   179
+  ],
+  "direction": "screen_left",
+  "restart": "open_play",
+  "landmarks": {
+   "9": [
+    157.0,
+    162.5
+   ],
+   "10": [
+    162.2,
+    208.1
+   ],
+   "11": [
+    162.4,
+    289.3
+   ],
+   "12": [
+    169.5,
+    428.1
+   ],
+   "13": [
+    739.0,
+    110.8
+   ],
+   "14": [
+    932.3,
+    169.2
+   ]
+  }
+ },
+ {
+  "clip": "offside clip 4.mov",
+  "expected": [
+   "too_close_to_call"
+  ],
+  "note": "user verdict (2026-12-10): close to call",
+  "kick_frame": 151,
+  "click": [
+   512,
+   168
+  ],
+  "direction": "screen_right",
+  "restart": "open_play",
+  "landmarks": {
+   "17": [
+    470.4,
+    123.0
+   ],
+   "18": [
+    480.9,
+    163.7
+   ],
+   "19": [
+    496.3,
+    228.7
+   ],
+   "20": [
+    507.2,
+    331.6
+   ],
+   "21": [
+    573.7,
+    188.7
+   ],
+   "22": [
+    633.5,
+    156.1
+   ],
+   "23": [
+    703.9,
+    239.6
+   ],
+   "24": [
+    632.8,
+    93.1
+   ],
+   "25": [
+    669.7,
+    129.5
+   ],
+   "26": [
+    711.6,
+    161.2
+   ],
+   "27": [
+    805.1,
+    239.4
+   ],
+   "28": [
+    895.2,
+    322.3
+   ],
+   "29": [
+    1096.3,
+    495.5
+   ],
+   "30": [
+    -272.7,
+    197.0
+   ]
+  }
+ },
+ {
+  "clip": "offside clip 5.mp4",
+  "expected": [
+   "offside"
+  ],
+  "note": "user verdict: offside",
+  "kick_frame": null,
+  "click": null,
+  "direction": "auto",
+  "restart": "open_play",
+  "landmarks": null
+ }
 ]

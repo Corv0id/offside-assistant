@@ -19,7 +19,7 @@ import numpy as np
 
 import landmark_editor
 from pipeline.analyze import AnalysisResult, Detectors, analyze_frame
-from pipeline.calibrate import KP_CONF_THRESHOLD, calibrate_single
+from pipeline.calibrate import KP_CONF_THRESHOLD, MAX_LINE_DIST, calibrate_single, line_distance
 from pipeline.landmarks import LANDMARK_NAMES, landmark_diagram, with_manual_points
 from pipeline.project import GROUND_POINTS
 from pipeline.render import draw_calibration_overlay
@@ -27,8 +27,8 @@ from pipeline.types import CalibStatus, Keypoints
 
 DIRECTIONS = {
     "auto (from the defending keeper / team)": "auto",
-    "attack towards the right goal (x = 105)": 1,
-    "attack towards the left goal (x = 0)": -1,
+    "attackers play towards the RIGHT of the screen": "screen_right",
+    "attackers play towards the LEFT of the screen": "screen_left",
 }
 RESTARTS = ["open_play", "goal_kick", "throw_in", "corner_kick"]
 MODE_CALIBRATE = "1 · adjust pitch landmarks"
@@ -77,8 +77,13 @@ def outliers(kps: Keypoints, calib) -> list[int]:
     return [int(i) for i in np.flatnonzero((kps.conf >= KP_CONF_THRESHOLD) & ~calib.inlier_mask)]
 
 
-def calibration_status(frame: np.ndarray, kps: Keypoints) -> str:
-    calib = calibrate_single(frame, kps)
+def user_confirmed(manual: dict, removed: list) -> bool:
+    """Landmarks edited by a person: the painted-line check only advises (faint lines, odd grass can fool it)."""
+    return bool(manual) or bool(removed)
+
+
+def calibration_status(frame: np.ndarray, kps: Keypoints, confirmed: bool = False) -> str:
+    calib = calibrate_single(frame, kps, check_lines=not confirmed)
     n = int((kps.conf >= KP_CONF_THRESHOLD).sum())
     bad = outliers(kps, calib)
     note = ""
@@ -87,14 +92,20 @@ def calibration_status(frame: np.ndarray, kps: Keypoints) -> str:
         note = (f" 🔴 Landmark{'s' if len(bad) > 1 else ''} {names} {'do' if len(bad) > 1 else 'does'} not fit the others "
                 f"and {'are' if len(bad) > 1 else 'is'} ignored (red): move onto the intersection or double-click to remove.")
     if calib.status is CalibStatus.OK:
-        return (f"✅ Calibration OK: {n - len(bad)} of {n} landmarks used, {calib.reproj_error_px:.1f} px, lines match "
-                f"the paint. Switch to *{MODE_RECEIVER}*.{note}")
+        lines = "lines match the paint"
+        if confirmed:
+            dist = line_distance(frame, calib.H_p2i)
+            if not dist <= MAX_LINE_DIST:  # nan (cannot judge) or too far
+                lines = ("the painted lines could not be confirmed automatically (faint lines or unusual grass): "
+                         "check that the magenta lines sit on them")
+        return (f"✅ Calibration OK: {n - len(bad)} of {n} landmarks used, {calib.reproj_error_px:.1f} px, {lines}. "
+                f"Switch to *{MODE_RECEIVER}*.{note}")
     return (f"⚠️ Calibration failed ({', '.join(calib.flags)}) with {n} landmarks. Drag the handles onto the painted "
             f"intersections until the magenta lines sit on the white lines (at least 4, spread out).{note}")
 
 
-def calibration_image(frame: np.ndarray, kps: Keypoints) -> np.ndarray:
-    return to_rgb(draw_calibration_overlay(frame, calibrate_single(frame, kps)))
+def calibration_image(frame: np.ndarray, kps: Keypoints, confirmed: bool = False) -> np.ndarray:
+    return to_rgb(draw_calibration_overlay(frame, calibrate_single(frame, kps, check_lines=not confirmed)))
 
 
 def load_frame(frame):
@@ -132,7 +143,7 @@ def on_editor_input(frame, auto, evt: gr.EventData):
     removed = ALL_LANDMARKS
     kps = current_keypoints(auto, manual, removed)
     editor = landmark_editor.editor_value(frame, kps, outliers(kps, calibrate_single(frame, kps)))
-    return editor, manual, removed, calibration_status(frame, kps)
+    return editor, manual, removed, calibration_status(frame, kps, confirmed=True)
 
 
 def on_reset(frame, auto):
@@ -147,31 +158,37 @@ def on_clear(frame, auto):
     if frame is None:
         return {}, {}, [], ""
     kps = current_keypoints(auto, {}, ALL_LANDMARKS)
-    return landmark_editor.editor_value(frame, kps), {}, ALL_LANDMARKS, calibration_status(frame, kps)
+    return landmark_editor.editor_value(frame, kps), {}, ALL_LANDMARKS, calibration_status(frame, kps, confirmed=True)
 
 
 def on_mode(mode, frame, auto, manual, removed):
     """Show the editor while calibrating, and the (official) calibration overlay to click the receiver on."""
     receiver = mode == MODE_RECEIVER
-    image = calibration_image(frame, current_keypoints(auto, manual, removed)) if frame is not None and receiver else None
+    confirmed = user_confirmed(manual, removed)
+    image = (calibration_image(frame, current_keypoints(auto, manual, removed), confirmed)
+             if frame is not None and receiver else None)
     return gr.update(visible=not receiver), gr.update(visible=receiver, value=image)
 
 
 def diagnostics(r: AnalysisResult) -> str:
     d, c = r.decision, r.calibration
-    lines = [f"### {d.verdict.value.replace('_', ' ').upper()}"]
+    heading = d.verdict.value.replace("_", " ").upper()
+    if d.verdict.value == "too_close_to_call" and r.margin is not None and r.margin.n_valid:
+        lean = "offside" if r.margin.p_beyond >= 0.5 else "onside"
+        heading += f" (leaning {lean}: {max(r.margin.p_beyond, 1 - r.margin.p_beyond):.0%})"
+    lines = [f"### {heading}"]
     if d.margin_m is not None:
         lines.append(f"**Margin** {d.margin_m:+.2f} m (positive = beyond the line); "
                      f"too-close band ±{r.tolerance_m:.2f} m")
     if r.margin is not None and r.margin.n_valid:
         lines.append(f"**Monte Carlo** mean {r.margin.mean_m:+.2f} m, std {r.margin.std_m:.3f} m "
-                     f"({r.margin.n_valid} samples)")
+                     f"({r.margin.n_valid} samples) · **beyond the line in {r.margin.p_beyond:.0%} of samples**")
     if d.offside_line_x_m is not None:
         ball = "n/a" if d.ball_line_x_m is None else f"{d.ball_line_x_m:.2f} m"
         lines.append(f"**Lines** governing x = {d.offside_line_x_m:.2f} m · second-last defender "
                      f"{d.defender_line_x_m:.2f} m · ball {ball}")
     if r.attack_dir is not None:
-        lines.append(f"**Attack direction** {'→ x = 105' if r.attack_dir == 1 else '← x = 0'} ({r.direction_basis})")
+        lines.append(f"**Attack direction** pitch {'+x' if r.attack_dir == 1 else '−x'} ({r.direction_basis})")
     lines.append(f"**Calibration** {c.status.value} · reproj {c.reproj_error_px:.2f} px · "
                  f"inliers {int(c.inlier_mask.sum())} · flags: {', '.join(c.flags) or 'none'}")
     if d.reasons:
@@ -194,7 +211,8 @@ def on_receiver(frame, auto, manual, removed, path, index, direction, restart, g
     kps = current_keypoints(auto, manual, removed)
     det = detectors().players.detect(frame)
     r = analyze_frame(frame, tuple(evt.index), direction=DIRECTIONS[direction], restart=restart,
-                      ground_point=ground_point, keypoints=kps, detections=det, detectors=detectors())
+                      ground_point=ground_point, keypoints=kps, detections=det, detectors=detectors(),
+                      check_lines=not user_confirmed(manual, removed))
     notes = diagnostics(r) + annotation(path, index, evt.index, direction, restart, kps)
     return notes, to_rgb(r.frame_image), to_rgb(r.topdown_image), to_rgb(r.calibration_image)
 

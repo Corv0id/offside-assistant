@@ -126,3 +126,24 @@ def test_infer_direction_no_keeper_empty_outfield_raises():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_two_teams_sets_aside_a_colour_matching_neither_team():
+    from pipeline.teams import NO_TEAM, _two_teams
+
+    red, blue = [[150.0, 200.0, 150.0]] * 5, [[60.0, 120.0, 60.0]] * 5
+    jitter = np.random.default_rng(0).normal(0, 3, (11, 3))
+    keeper = [[105.0, 160.0, 105.0]]  # about equally far from both teams
+    ids = _two_teams(np.array(red + blue + keeper) + jitter)
+    assert ids[10] == NO_TEAM
+    assert len(set(ids[:5])) == 1 and len(set(ids[5:10])) == 1 and ids[0] != ids[5]
+
+
+def test_two_teams_keeps_a_skewed_crop_in_the_nearer_team():
+    from pipeline.teams import _two_teams
+
+    white, dark = [[210.0, 118.0, 140.0]] * 6, [[120.0, 115.0, 148.0]] * 6
+    jitter = np.random.default_rng(1).normal(0, 2, (13, 3))
+    overlapped = [[235.0, 123.0, 133.0]]  # a white shirt brightened/skewed, far nearer to white than to dark
+    ids = _two_teams(np.array(white + dark + overlapped) + jitter)
+    assert ids[12] == ids[0]

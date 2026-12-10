@@ -38,6 +38,7 @@ def situation(x_attacker: float, x_second_last: float):
 def run(x_att, x_def, **kw) -> MarginEstimate:
     attacker, defenders, ball = situation(x_att, x_def)
     kw.setdefault("n_samples", 150)
+    kw.setdefault("body_sigma_m", 0.0)  # these tests isolate pixel noise; body extent is tested on its own
     return estimate_margin(FRAME, keypoints(kw.pop("only", PENALTY_AREA_KPS)), attacker, defenders, ball, -1,
                            PITCH_LENGTH_M, **kw)
 
@@ -105,8 +106,15 @@ def test_off_frame_landmarks_widen_the_band():
     off = kps.xy[PENALTY_AREA_KPS][:, 0] >= 400  # these landmarks fall outside a 400 px wide frame
     assert 0 < off.sum() < len(PENALTY_AREA_KPS) - 3
     wide = estimate_margin(FRAME, kps, attacker, defenders, ball, -1, PITCH_LENGTH_M, n_samples=150, seed=4,
-                           box_sigma_px=0.0)
+                           box_sigma_px=0.0, body_sigma_m=0.0)
     narrow = estimate_margin(FRAME[:, :400], kps, attacker, defenders, ball, -1, PITCH_LENGTH_M, n_samples=150,
-                             seed=4, box_sigma_px=0.0)
+                             seed=4, box_sigma_px=0.0, body_sigma_m=0.0)
     assert narrow.n_valid == wide.n_valid == 150
     assert narrow.std_m > 1.3 * wide.std_m
+
+
+def test_body_extent_alone_spreads_the_margin():
+    """Attacker and second-last defender each get ~0.2 m of unseen body extent: margin std ~ sqrt(2) * 0.2."""
+    est = run(14.0, 14.5, kp_sigma_px=0.0, box_sigma_px=0.0, body_sigma_m=0.2, n_samples=400, seed=5)
+    assert est.std_m == pytest.approx(np.sqrt(2) * 0.2, rel=0.15)
+    assert est.mean_m == pytest.approx(0.5, abs=0.05)

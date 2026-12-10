@@ -8,6 +8,7 @@ are ints 0 or 1.
 import logging
 
 import numpy as np
+from sklearn.cluster import KMeans
 
 from pipeline.types import FrameDetections
 
@@ -181,7 +182,6 @@ def split_by_colour(frame: np.ndarray, detections: FrameDetections) -> np.ndarra
     Same output contract as TeamSplitter.predict.
     """
     import cv2
-    from sklearn.cluster import KMeans
 
     ids = np.full(len(detections.classes), NO_TEAM, dtype=np.int64)
     is_player = np.array([c == "player" for c in detections.classes], dtype=bool)
@@ -193,8 +193,38 @@ def split_by_colour(frame: np.ndarray, detections: FrameDetections) -> np.ndarra
         shirt = crop[int(0.2 * h) : max(int(0.45 * h), int(0.2 * h) + 1), w // 4 : max(3 * w // 4, w // 4 + 1)]
         lab = cv2.cvtColor(shirt, cv2.COLOR_BGR2LAB) if shirt.size else np.zeros((1, 1, 3), np.uint8)
         colours.append(lab.reshape(-1, 3).mean(axis=0))
-    ids[is_player] = KMeans(n_clusters=2, n_init=10, random_state=0).fit_predict(np.array(colours))
+    ids[is_player] = _two_teams(np.array(colours))
     return ids
+
+
+OUTLIER_FRAC = 0.15  # a third colour group this small is a keeper/referee detected as "player", not a team
+OUTLIER_SPREAD = 3.0  # ...but only if it is further than this many within-team spreads from both teams
+OUTLIER_RATIO = 0.4  # ...and not clearly closer to one team (nearer distance <= this x the farther one)
+
+
+def _two_teams(colours: np.ndarray) -> np.ndarray:
+    """0/1 per row, or NO_TEAM for a small group whose colour matches neither team (3-means, smallest group)."""
+    two = KMeans(n_clusters=2, n_init=10, random_state=0).fit_predict(colours)
+    if len(colours) < 5:
+        return two
+    three = KMeans(n_clusters=3, n_init=10, random_state=0).fit_predict(colours)
+    sizes = np.bincount(three, minlength=3)
+    small = int(np.argmin(sizes))
+    if sizes[small] > max(1, round(OUTLIER_FRAC * len(colours))):
+        return two
+    teams = [c for c in range(3) if c != small]
+    out = np.full(len(colours), NO_TEAM, dtype=np.int64)
+    out[three == teams[0]], out[three == teams[1]] = 0, 1
+    # A small group is only "neither team" if its colour is far from both teams relative to their own spread;
+    # otherwise (e.g. a crop that overlaps another player) it joins the nearer team.
+    centres = [colours[out == t].mean(axis=0) for t in (0, 1)]
+    spreads = [np.linalg.norm(colours[out == t] - centres[t], axis=1).mean() + 1e-6 for t in (0, 1)]
+    for i in np.flatnonzero(three == small):
+        dist = [float(np.linalg.norm(colours[i] - centres[t])) for t in (0, 1)]
+        near = int(np.argmin(dist))
+        if dist[near] / spreads[near] <= OUTLIER_SPREAD or dist[near] <= OUTLIER_RATIO * dist[1 - near]:
+            out[i] = near
+    return out
 
 
 def _class_boxes(det: FrameDetections, name: str) -> np.ndarray:
