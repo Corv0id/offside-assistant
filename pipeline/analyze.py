@@ -189,8 +189,11 @@ def _frame_image(frame, calib, decision, detections, receiver, defenders) -> np.
     text = decision.verdict.value.upper().replace("_", " ")
     if decision.margin_m is not None:
         text += f"  margin {decision.margin_m:+.2f} m"
-    cv2.rectangle(out, (0, 0), (out.shape[1], 44), VERDICT_BGR[decision.verdict], -1)
-    cv2.putText(out, text, (12, 31), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2)
+    scale = max(0.45, out.shape[1] / 1920)  # 1.0 at 1080p, readable on 360-480p clips
+    banner = int(44 * scale)
+    cv2.rectangle(out, (0, 0), (out.shape[1], banner), VERDICT_BGR[decision.verdict], -1)
+    cv2.putText(out, text, (int(12 * scale), int(31 * scale)), cv2.FONT_HERSHEY_SIMPLEX, scale, (255, 255, 255),
+                max(1, int(round(2 * scale))))
     return out
 
 

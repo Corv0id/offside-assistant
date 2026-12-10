@@ -39,16 +39,38 @@ def test_current_keypoints_applies_manual_edits():
     assert kps.conf[1] == 0.0 and kps.conf[0] == 0.9
 
 
-def test_landmark_buttons():
+def test_editor_input_freezes_the_handles_as_manual():
+    import types
+
     frame = np.zeros((48, 64, 3), np.uint8)
-    label = app.LANDMARK_CHOICES[0]
-    _, manual, removed, status = app.on_landmark_edit("ignore_auto", frame, _keypoints(), {"3": [1, 2]}, [], label)
-    assert removed == list(range(32)) and manual == {"3": [1, 2]}
-    assert status.startswith("⚠️")  # one landmark cannot calibrate
-    _, manual, removed, _ = app.on_landmark_edit("remove", frame, _keypoints(), {"0": [1, 2]}, [], label)
-    assert manual == {} and removed == [0]
-    _, manual, removed, _ = app.on_landmark_edit("reset", frame, _keypoints(), {"0": [1, 2]}, [4], label)
-    assert manual == {} and removed == []
+    evt = types.SimpleNamespace(points={"3": [1.0, 2.0], "7": [5.5, 6.5]})
+    value, manual, removed, status = app.on_editor_input(frame, _keypoints(), evt)
+    assert sorted(value["points"]) == ["3", "7"] and value["outliers"] == []
+    assert manual == {"3": [1.0, 2.0], "7": [5.5, 6.5]}
+    assert removed == list(range(32))  # auto points not shown in the editor are not used
+    kps = app.current_keypoints(_keypoints(), manual, removed)
+    assert np.flatnonzero(kps.conf >= 0.5).tolist() == [3, 7]
+    assert status.startswith("⚠️")  # two landmarks cannot calibrate
+
+
+def test_reset_and_clear():
+    frame = np.zeros((48, 64, 3), np.uint8)
+    value, manual, removed, _ = app.on_reset(frame, _keypoints())
+    assert manual == {} and removed == [] and sorted(value["points"]) == ["0", "1", "2"]
+    value, manual, removed, _ = app.on_clear(frame, _keypoints())
+    assert manual == {} and removed == list(range(32)) and value["points"] == {}
+
+
+def test_editor_value():
+    import landmark_editor
+
+    frame = np.zeros((48, 64, 3), np.uint8)
+    v = landmark_editor.editor_value(frame, _keypoints())
+    assert v["w"] == 64 and v["h"] == 48 and v["img"].startswith("data:image/jpeg;base64,")
+    assert v["points"]["1"] == [2.0, 3.0]
+    assert len(v["verts"]) == 32 and len(v["names"]) == 32
+    assert all(0 <= i < 32 and 0 <= j < 32 for i, j in v["edges"])
+    assert landmark_editor.editor_value(None, None) == {}
 
 
 def test_annotation_records_landmarks_used():
@@ -58,3 +80,22 @@ def test_annotation_records_landmarks_used():
     item = json.loads(line.split("`")[1])
     assert item["clip"] == "clip 1.mp4" and item["kick_frame"] == 12 and item["click"] == [100, 200]
     assert sorted(item["landmarks"]) == ["0", "1", "2"]
+
+
+def test_misplaced_landmark_is_reported_as_outlier():
+    import cv2
+
+    from pipeline.pitch import VERTICES_M
+    from pipeline.project import pitch_to_image
+
+    H = cv2.getPerspectiveTransform(np.float32([[0, 0], [60, 0], [60, 68], [0, 68]]),
+                                    np.float32([[150, 180], [1750, 180], [2400, 1150], [-500, 1150]])).astype(float)
+    ids = [0, 1, 6, 7, 8, 9, 10, 12]
+    xy = pitch_to_image(H, VERTICES_M[ids])
+    xy[3] += (40.0, 0.0)  # landmark 7 dragged 40 px off its intersection
+    manual = {str(i): p.tolist() for i, p in zip(ids, xy)}
+    frame = np.zeros((1080, 1920, 3), np.uint8)  # no grass: the line check abstains
+    kps = app.current_keypoints(None, manual, app.ALL_LANDMARKS)
+    assert app.outliers(kps, app.calibrate_single(frame, kps)) == [7]
+    status = app.calibration_status(frame, kps)
+    assert status.startswith("✅") and "7 of 8 landmarks used" in status and "Landmark 7 does not fit" in status

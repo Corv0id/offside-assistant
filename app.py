@@ -3,20 +3,27 @@
     uv run python app.py        # http://127.0.0.1:7860
 """
 
+import json
 import logging
+import os
 from functools import lru_cache
+from pathlib import Path
 
 import cv2
-import gradio as gr
+
+os.environ.setdefault("GRADIO_ANALYTICS_ENABLED", "False")  # keep everything on localhost
+os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+
+import gradio as gr  # noqa: E402
 import numpy as np
 
+import landmark_editor
 from pipeline.analyze import AnalysisResult, Detectors, analyze_frame
 from pipeline.calibrate import KP_CONF_THRESHOLD, calibrate_single
-from pipeline.landmarks import LANDMARK_NAMES, landmark_diagram, landmark_label, with_manual_points
+from pipeline.landmarks import LANDMARK_NAMES, landmark_diagram, with_manual_points
 from pipeline.project import GROUND_POINTS
 from pipeline.render import draw_calibration_overlay
 from pipeline.types import CalibStatus, Keypoints
-
 
 DIRECTIONS = {
     "auto (from the defending keeper / team)": "auto",
@@ -24,11 +31,9 @@ DIRECTIONS = {
     "attack towards the left goal (x = 0)": -1,
 }
 RESTARTS = ["open_play", "goal_kick", "throw_in", "corner_kick"]
-MODE_CALIBRATE = "1 · place pitch landmarks"
+MODE_CALIBRATE = "1 · adjust pitch landmarks"
 MODE_RECEIVER = "2 · click the receiver"
-LANDMARK_CHOICES = [landmark_label(i) for i in range(len(LANDMARK_NAMES))]
-MANUAL_BGR = (255, 0, 255)
-AUTO_BGR = (0, 255, 255)
+ALL_LANDMARKS = list(range(len(LANDMARK_NAMES)))
 
 
 @lru_cache(maxsize=1)
@@ -55,19 +60,57 @@ def to_rgb(bgr: np.ndarray) -> np.ndarray:
     return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
 
 
+# --- calibration state: auto keypoints + manual edits ------------------------------------------------------------
+# manual: {"index": [x, y]} placed or moved by the user; removed: indices whose auto keypoint is ignored.
+# Any edit in the editor freezes the whole handle set as manual (removed = all), so what you see is what is used.
+
+
+def current_keypoints(auto: Keypoints | None, manual: dict, removed: list) -> Keypoints:
+    points = {int(i): tuple(xy) for i, xy in manual.items()}
+    return with_manual_points(auto, points, set(int(i) for i in removed))
+
+
+def outliers(kps: Keypoints, calib) -> list[int]:
+    """Landmarks in use that the RANSAC fit rejected (only meaningful once a homography was fitted)."""
+    if calib.H_p2i is None:
+        return []
+    return [int(i) for i in np.flatnonzero((kps.conf >= KP_CONF_THRESHOLD) & ~calib.inlier_mask)]
+
+
+def calibration_status(frame: np.ndarray, kps: Keypoints) -> str:
+    calib = calibrate_single(frame, kps)
+    n = int((kps.conf >= KP_CONF_THRESHOLD).sum())
+    bad = outliers(kps, calib)
+    note = ""
+    if bad:
+        names = ", ".join(str(i) for i in bad)
+        note = (f" 🔴 Landmark{'s' if len(bad) > 1 else ''} {names} {'do' if len(bad) > 1 else 'does'} not fit the others "
+                f"and {'are' if len(bad) > 1 else 'is'} ignored (red): move onto the intersection or double-click to remove.")
+    if calib.status is CalibStatus.OK:
+        return (f"✅ Calibration OK: {n - len(bad)} of {n} landmarks used, {calib.reproj_error_px:.1f} px, lines match "
+                f"the paint. Switch to *{MODE_RECEIVER}*.{note}")
+    return (f"⚠️ Calibration failed ({', '.join(calib.flags)}) with {n} landmarks. Drag the handles onto the painted "
+            f"intersections until the magenta lines sit on the white lines (at least 4, spread out).{note}")
+
+
+def calibration_image(frame: np.ndarray, kps: Keypoints) -> np.ndarray:
+    return to_rgb(draw_calibration_overlay(frame, calibrate_single(frame, kps)))
+
+
 def load_frame(frame):
-    """New kick frame: detect auto keypoints, clear manual edits, show the calibration to check."""
+    """New kick frame: detect auto keypoints, clear manual edits, show them in the editor."""
     if frame is None:
-        return None, None, None, {}, [], "", gr.update()
+        return {}, None, None, None, {}, [], "", gr.update()
     auto = detectors().pitch.detect(frame)
-    image, status = calibration_view(frame, auto, {}, [])
+    status = calibration_status(frame, auto)
     mode = MODE_RECEIVER if status.startswith("✅") else MODE_CALIBRATE
-    return image, frame, auto, {}, [], status, gr.update(value=mode)
+    return (landmark_editor.editor_value(frame, auto), calibration_image(frame, auto), frame, auto, {}, [], status,
+            gr.update(value=mode))
 
 
 def on_video(path):
     if not path:
-        return (gr.update(maximum=0, value=0, visible=False), *load_frame(None))
+        return (gr.update(visible=False), *load_frame(None))
     n, fps = video_info(path)
     slider = gr.update(minimum=0, maximum=max(n - 1, 0), value=0, step=1, visible=True, label=f"kick frame ({fps:.0f} fps)")
     return (slider, *load_frame(read_frame(path, 0)))
@@ -81,46 +124,37 @@ def on_still(image):
     return load_frame(None if image is None else cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
 
 
-def current_keypoints(auto: Keypoints | None, manual: dict, removed: list) -> Keypoints:
-    points = {int(i): tuple(xy) for i, xy in manual.items()}
-    return with_manual_points(auto, points, set(int(i) for i in removed))
-
-
-def calibration_view(frame, auto, manual, removed) -> tuple[np.ndarray, str]:
-    """Calibration overlay with every used landmark numbered (magenta = placed by you, yellow = auto)."""
-    kps = current_keypoints(auto, manual, removed)
-    calib = calibrate_single(frame, kps)
-    image = draw_calibration_overlay(frame, calib)
-    scale = max(0.4, frame.shape[1] / 1600)
-    for i in np.flatnonzero(kps.conf >= KP_CONF_THRESHOLD):
-        x, y = kps.xy[i].round().astype(int)
-        colour = MANUAL_BGR if str(i) in {str(k) for k in manual} else AUTO_BGR
-        cv2.circle(image, (int(x), int(y)), max(3, int(4 * scale)), colour, -1)
-        cv2.putText(image, str(i), (int(x) + 6, int(y) - 6), cv2.FONT_HERSHEY_SIMPLEX, scale, colour, 2)
-    if calib.status is CalibStatus.OK:
-        status = (f"✅ Calibration OK ({calib.reproj_error_px:.1f} px). Check that the magenta lines sit on the "
-                  f"painted lines, then switch to *{MODE_RECEIVER}*.")
-    else:
-        status = (f"⚠️ Calibration failed ({', '.join(calib.flags)}). Fix it in *{MODE_CALIBRATE}*: choose a landmark, "
-                  f"click where it is in the frame; remove wrong ones, or ignore all auto landmarks and place at "
-                  f"least 4 spread-out ones yourself.")
-    return to_rgb(image), status
-
-
-def on_landmark_edit(action, frame, auto, manual, removed, landmark):
+def on_editor_input(frame, auto, evt: gr.EventData):
+    """Handles moved/added/removed in the browser: they become the landmarks used; rejected ones come back red."""
     if frame is None:
-        raise gr.Error("Load a clip or an image first.")
-    manual, removed = dict(manual), list(removed)
-    i = LANDMARK_CHOICES.index(landmark)
-    if action == "remove":
-        manual.pop(str(i), None)
-        removed = sorted(set(removed) | {i})
-    elif action == "ignore_auto":
-        removed = list(range(len(LANDMARK_NAMES)))
-    elif action == "reset":
-        manual, removed = {}, []
-    image, status = calibration_view(frame, auto, manual, removed)
-    return image, manual, removed, status
+        return gr.update(), {}, [], ""
+    manual = {str(i): [float(x), float(y)] for i, (x, y) in (getattr(evt, "points", None) or {}).items()}
+    removed = ALL_LANDMARKS
+    kps = current_keypoints(auto, manual, removed)
+    editor = landmark_editor.editor_value(frame, kps, outliers(kps, calibrate_single(frame, kps)))
+    return editor, manual, removed, calibration_status(frame, kps)
+
+
+def on_reset(frame, auto):
+    """Back to the detector's landmarks."""
+    if frame is None:
+        return {}, {}, [], ""
+    return landmark_editor.editor_value(frame, auto), {}, [], calibration_status(frame, auto)
+
+
+def on_clear(frame, auto):
+    """Drop every auto landmark and start placing from scratch."""
+    if frame is None:
+        return {}, {}, [], ""
+    kps = current_keypoints(auto, {}, ALL_LANDMARKS)
+    return landmark_editor.editor_value(frame, kps), {}, ALL_LANDMARKS, calibration_status(frame, kps)
+
+
+def on_mode(mode, frame, auto, manual, removed):
+    """Show the editor while calibrating, and the (official) calibration overlay to click the receiver on."""
+    receiver = mode == MODE_RECEIVER
+    image = calibration_image(frame, current_keypoints(auto, manual, removed)) if frame is not None and receiver else None
+    return gr.update(visible=not receiver), gr.update(visible=receiver, value=image)
 
 
 def diagnostics(r: AnalysisResult) -> str:
@@ -147,9 +181,6 @@ def diagnostics(r: AnalysisResult) -> str:
 
 def annotation(path, index, click, direction, restart, kps: Keypoints) -> str:
     """One situation for eval/situations.json: everything needed to reproduce this analysis without the UI."""
-    import json
-    from pathlib import Path
-
     used = {int(i): [round(float(v), 1) for v in kps.xy[i]] for i in np.flatnonzero(kps.conf >= KP_CONF_THRESHOLD)}
     item = {"clip": Path(path).name if path else None, "kick_frame": int(index or 0),
             "click": [int(click[0]), int(click[1])], "direction": DIRECTIONS[direction], "restart": restart,
@@ -157,35 +188,26 @@ def annotation(path, index, click, direction, restart, kps: Keypoints) -> str:
     return f"\n\n**Annotation** `{json.dumps(item)}`"
 
 
-def on_select(mode, frame, auto, manual, removed, landmark, path, index, direction, restart, ground_point,
-              evt: gr.SelectData):
+def on_receiver(frame, auto, manual, removed, path, index, direction, restart, ground_point, evt: gr.SelectData):
     if frame is None:
         raise gr.Error("Load a clip or an image first.")
-    if mode == MODE_CALIBRATE:
-        i = LANDMARK_CHOICES.index(landmark)
-        manual = {**manual, str(i): [float(evt.index[0]), float(evt.index[1])]}
-        removed = [r for r in removed if r != i]
-        image, status = calibration_view(frame, auto, manual, removed)
-        nxt = LANDMARK_CHOICES[(i + 1) % len(LANDMARK_CHOICES)]
-        return image, manual, removed, status, gr.update(value=nxt), gr.update(), gr.update(), gr.update(), gr.update()
     kps = current_keypoints(auto, manual, removed)
     det = detectors().players.detect(frame)
     r = analyze_frame(frame, tuple(evt.index), direction=DIRECTIONS[direction], restart=restart,
                       ground_point=ground_point, keypoints=kps, detections=det, detectors=detectors())
     notes = diagnostics(r) + annotation(path, index, evt.index, direction, restart, kps)
-    return (gr.update(), manual, removed, gr.update(), gr.update(), notes, to_rgb(r.frame_image),
-            to_rgb(r.topdown_image), to_rgb(r.calibration_image))
+    return notes, to_rgb(r.frame_image), to_rgb(r.topdown_image), to_rgb(r.calibration_image)
 
 
 def build() -> gr.Blocks:
-    with gr.Blocks(title="Offside Assistant") as demo:
+    with gr.Blocks(title="Offside Assistant", analytics_enabled=False) as demo:
         gr.Markdown(
             "# Semi-automated offside assistant\n"
-            "Upload a clip and move the slider to the frame where the ball is played. **Check the calibration**: the "
-            "magenta lines must sit on the painted pitch lines; if not, place a few landmarks yourself. Then **click "
-            "the receiver**. You choose the kick frame, the calibration and the receiver, as in semi-automated VAR; "
-            "the tool finds the second-last defender and the ball and returns *too close to call* when the margin is "
-            "inside this situation's measurement uncertainty."
+            "Upload a clip and move the slider to the frame where the ball is played. **Check the calibration**: drag "
+            "the landmark handles until the magenta lines sit on the painted lines. Then **click the receiver**. You "
+            "choose the kick frame, the calibration and the receiver, as in semi-automated VAR; the tool finds the "
+            "second-last defender and the ball and returns *too close to call* when the margin is inside this "
+            "situation's measurement uncertainty."
         )
         frame_state, auto_state = gr.State(None), gr.State(None)
         manual_state, removed_state = gr.State({}), gr.State([])
@@ -194,20 +216,20 @@ def build() -> gr.Blocks:
                 video = gr.Video(label="clip", sources=["upload"])
                 still = gr.Image(label="…or a still frame", type="numpy", sources=["upload"])
                 slider = gr.Slider(label="kick frame", visible=False)
-                mode = gr.Radio([MODE_CALIBRATE, MODE_RECEIVER], value=MODE_CALIBRATE, label="clicking on the frame will")
-                with gr.Group():
-                    landmark = gr.Dropdown(LANDMARK_CHOICES, value=LANDMARK_CHOICES[9], label="landmark to place")
-                    with gr.Row():
-                        remove_btn = gr.Button("remove this landmark", size="sm")
-                        ignore_btn = gr.Button("ignore all auto landmarks", size="sm")
-                        reset_btn = gr.Button("reset to auto", size="sm")
+                mode = gr.Radio([MODE_CALIBRATE, MODE_RECEIVER], value=MODE_CALIBRATE, label="step")
+                with gr.Row():
+                    reset_btn = gr.Button("reset to detected landmarks", size="sm")
+                    clear_btn = gr.Button("clear all landmarks", size="sm")
                 with gr.Accordion("landmark numbers", open=False):
                     gr.Image(to_rgb(landmark_diagram()), show_label=False, interactive=False)
                 direction = gr.Radio(list(DIRECTIONS), value=next(iter(DIRECTIONS)), label="attack direction")
                 restart = gr.Dropdown(RESTARTS, value="open_play", label="restart")
                 ground = gr.Dropdown(sorted(GROUND_POINTS), value="bottom_center", label="ground point")
             with gr.Column(scale=2):
-                frame_view = gr.Image(label="kick frame", type="numpy", interactive=False)
+                editor = gr.HTML(value={}, html_template=landmark_editor.TEMPLATE, css_template=landmark_editor.CSS,
+                                 js_on_load=landmark_editor.JS)
+                frame_view = gr.Image(label="kick frame: click the receiver", type="numpy", interactive=False,
+                                      visible=False)
                 calib_status = gr.Markdown()
                 verdict = gr.Markdown()
         with gr.Row():
@@ -216,19 +238,18 @@ def build() -> gr.Blocks:
         calib_view = gr.Image(label="calibration used (magenta = projected pitch lines)", type="numpy",
                               interactive=False)
 
-        loaded = [frame_view, frame_state, auto_state, manual_state, removed_state, calib_status, mode]
+        loaded = [editor, frame_view, frame_state, auto_state, manual_state, removed_state, calib_status, mode]
         video.change(on_video, video, [slider, *loaded])
         slider.release(on_slider, [video, slider], loaded)
         still.upload(on_still, still, loaded)
-        edit_in = [frame_state, auto_state, manual_state, removed_state, landmark]
-        edit_out = [frame_view, manual_state, removed_state, calib_status]
-        for btn, action in ((remove_btn, "remove"), (ignore_btn, "ignore_auto"), (reset_btn, "reset")):
-            btn.click(lambda *a, act=action: on_landmark_edit(act, *a), edit_in, edit_out)
+        editor.input(on_editor_input, [frame_state, auto_state], [editor, manual_state, removed_state, calib_status])
+        reset_btn.click(on_reset, [frame_state, auto_state], [editor, manual_state, removed_state, calib_status])
+        clear_btn.click(on_clear, [frame_state, auto_state], [editor, manual_state, removed_state, calib_status])
+        mode.change(on_mode, [mode, frame_state, auto_state, manual_state, removed_state], [editor, frame_view])
         frame_view.select(
-            on_select,
-            [mode, *edit_in, video, slider, direction, restart, ground],
-            [frame_view, manual_state, removed_state, calib_status, landmark, verdict, result_view, topdown_view,
-             calib_view],
+            on_receiver,
+            [frame_state, auto_state, manual_state, removed_state, video, slider, direction, restart, ground],
+            [verdict, result_view, topdown_view, calib_view],
         )
     return demo
 
