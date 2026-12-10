@@ -107,3 +107,13 @@ def test_confirm_freezes_the_shown_landmarks():
     assert sorted(manual) == ["0", "1", "2"] and removed == list(range(32))
     assert sorted(value["points"]) == ["0", "1", "2"]
     assert app.user_confirmed(manual, removed)
+
+
+def test_annotation_records_the_defender_click():
+    import json
+
+    line = app.annotation("/x/c.mp4", 3, [10, 20], next(iter(app.DIRECTIONS)), "open_play", _keypoints(), [30.4, 40.6])
+    item = json.loads(line.split("`")[1])
+    assert item["defender_click"] == [30, 40]
+    assert "defender_click" not in json.loads(app.annotation("/x/c.mp4", 3, [10, 20], next(iter(app.DIRECTIONS)),
+                                                              "open_play", _keypoints()).split("`")[1])

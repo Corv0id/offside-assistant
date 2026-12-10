@@ -28,6 +28,8 @@ VERDICT_BGR = {
 }
 RECEIVER_BGR = (0, 0, 255)
 DEFENDER_BGR = (255, 128, 0)
+TEAM_BGR = {0: (255, 191, 0), 1: (147, 20, 255)}  # same colours as the top-down view (#00BFFF, #FF1493)
+NO_TEAM_BGR = (160, 160, 160)
 
 
 @dataclass(frozen=True)
@@ -80,12 +82,15 @@ def analyze_frame(
     team_ids: np.ndarray | None = None,
     n_samples: int | None = None,
     check_lines: bool = True,
+    defender_xy: tuple[float, float] | np.ndarray | None = None,
 ) -> AnalysisResult:
     """Decide whether the player at `click_xy` (pixels) is in an offside position at this frame.
 
     direction: "auto" (from the defending team's keeper, else its mean x), "screen_right" / "screen_left" (towards that
     side of the image, converted with the calibration), or +1 / -1 (attack towards x = length / x = 0).
     check_lines=False: landmarks confirmed by a person; the painted-line check is advisory and done by the caller.
+    defender_xy: a click (pixels) on the player a person judges to be the second-last defender; overrides the automatic
+    choice (team split, keeper rules). The ball line and the uncertainty band still apply.
     keypoints / detections / team_ids: inject precomputed values (e.g. a clip-fitted TeamSplitter's predictions);
     whatever is missing is computed with `detectors` (loaded on demand).
     """
@@ -120,7 +125,7 @@ def analyze_frame(
             direction_basis=basis,
             margin=margin,
             tolerance_m=tol,
-            frame_image=_frame_image(frame, calib, decision, detections, receiver, defenders),
+            frame_image=_frame_image(frame, calib, decision, detections, receiver, defenders, ids),
             calibration_image=draw_calibration_overlay(frame, calib),
             topdown_image=_topdown(pitch_xy, ids, classes, detections, decision, receiver),
         )
@@ -167,6 +172,18 @@ def analyze_frame(
     if not (keeper_candidates & in_defended_box).any() and not _visible(calib.H_p2i, frame.shape, (goal_x, PITCH_WIDTH_M / 2)):
         virtual_keeper = np.array([[goal_x, PITCH_WIDTH_M / 2]])
         notes.append("goalkeeper out of view: assumed on the goal line")
+
+    if defender_xy is not None:
+        people = np.flatnonzero((is_player | is_gk) & (np.arange(len(classes)) != receiver))
+        pick = select_player(detections.boxes[people], np.asarray(defender_xy, dtype=np.float64))
+        if pick is None:
+            return result(_undecidable("no player at the clicked second-last defender"), pitch_xy, defenders,
+                          attack_dir, basis)
+        chosen = int(people[pick])
+        ids[chosen] = 1 - attack_team
+        defenders = np.array([chosen])
+        virtual_keeper = np.array([[goal_x, PITCH_WIDTH_M / 2]])  # someone deeper (the keeper): chosen is second-last
+        notes = ["second-last defender chosen by the user"]
 
     ball, skipped = _pick_ball(classes, detections.confidences, pitch_xy)
     if skipped:
@@ -257,10 +274,20 @@ def _pick_ball(classes: np.ndarray, confidences: np.ndarray, pitch_xy: np.ndarra
     return None, skipped
 
 
-def _frame_image(frame, calib, decision, detections, receiver, defenders) -> np.ndarray:
+def _frame_image(frame, calib, decision, detections, receiver, defenders, ids) -> np.ndarray:
     out = frame.copy()
     if calib.H_p2i is not None and decision.offside_line_x_m is not None:
         out = draw_offside_line(out, calib.H_p2i, decision.offside_line_x_m)
+    # team of every player as a dot at the feet, so a wrong split or a missed defender is visible at a glance
+    r = max(3, int(round(out.shape[1] / 220)))
+    for i, cls in enumerate(detections.classes):
+        if cls not in ("player", "goalkeeper"):
+            continue
+        x1, _, x2, y2 = detections.boxes[i]
+        colour = TEAM_BGR.get(int(ids[i]), NO_TEAM_BGR)
+        centre = (int(round((x1 + x2) / 2)), int(round(y2)))
+        cv2.circle(out, centre, r, colour, -1)
+        cv2.circle(out, centre, r, (0, 0, 0), 1)
     for idx, colour in ((decision.second_last_defender_idx, DEFENDER_BGR), (receiver, RECEIVER_BGR)):
         if idx is not None:
             x1, y1, x2, y2 = detections.boxes[idx].round().astype(int)

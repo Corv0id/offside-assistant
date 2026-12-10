@@ -51,7 +51,8 @@ def main() -> int:
         keypoints = with_manual_points(None, landmarks)
         r = analyze_frame(frame, tuple(s["click"]), direction=s.get("direction", "auto"),
                           restart=s.get("restart", "open_play"), keypoints=keypoints, detectors=detectors,
-                          check_lines=False)  # landmarks confirmed by a person
+                          check_lines=False,  # landmarks confirmed by a person
+                          defender_xy=s.get("defender_click"))
         verdict = r.decision.verdict.value
         judged += 1
         agree += verdict in s["expected"]

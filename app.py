@@ -33,6 +33,7 @@ DIRECTIONS = {
 RESTARTS = ["open_play", "goal_kick", "throw_in", "corner_kick"]
 MODE_CALIBRATE = "1 · adjust pitch landmarks"
 MODE_RECEIVER = "2 · click the receiver"
+MODE_DEFENDER = "3 · (optional) click the second-last defender"
 ALL_LANDMARKS = list(range(len(LANDMARK_NAMES)))
 
 
@@ -115,12 +116,12 @@ def calibration_image(frame: np.ndarray, kps: Keypoints, confirmed: bool = False
 def load_frame(frame):
     """New kick frame: detect auto keypoints, clear manual edits, show them in the editor."""
     if frame is None:
-        return {}, None, None, None, {}, [], "", gr.update()
+        return {}, None, None, None, {}, [], "", gr.update(), None, None
     auto = detectors().pitch.detect(frame)
     status = calibration_status(frame, auto)
     mode = MODE_RECEIVER if status.startswith("✅") else MODE_CALIBRATE
     return (landmark_editor.editor_value(frame, auto), calibration_image(frame, auto), frame, auto, {}, [], status,
-            gr.update(value=mode))
+            gr.update(value=mode), None, None)
 
 
 def on_video(path):
@@ -178,7 +179,7 @@ def on_clear(frame, auto):
 
 def on_mode(mode, frame, auto, manual, removed):
     """Show the editor while calibrating, and the (official) calibration overlay to click the receiver on."""
-    receiver = mode == MODE_RECEIVER
+    receiver = mode in (MODE_RECEIVER, MODE_DEFENDER)
     confirmed = user_confirmed(manual, removed)
     image = (calibration_image(frame, current_keypoints(auto, manual, removed), confirmed)
              if frame is not None and receiver else None)
@@ -211,25 +212,52 @@ def diagnostics(r: AnalysisResult) -> str:
     return "\n\n".join(lines)
 
 
-def annotation(path, index, click, direction, restart, kps: Keypoints) -> str:
+def annotation(path, index, click, direction, restart, kps: Keypoints, defender_click=None) -> str:
     """One situation for eval/situations.json: everything needed to reproduce this analysis without the UI."""
     used = {int(i): [round(float(v), 1) for v in kps.xy[i]] for i in np.flatnonzero(kps.conf >= KP_CONF_THRESHOLD)}
     item = {"clip": Path(path).name if path else None, "kick_frame": int(index or 0),
             "click": [int(click[0]), int(click[1])], "direction": DIRECTIONS[direction], "restart": restart,
             "landmarks": used, "expected": "?"}
+    if defender_click is not None:
+        item["defender_click"] = [int(defender_click[0]), int(defender_click[1])]
     return f"\n\n**Annotation** `{json.dumps(item)}`"
 
 
-def on_receiver(frame, auto, manual, removed, path, index, direction, restart, ground_point, evt: gr.SelectData):
-    if frame is None:
-        raise gr.Error("Load a clip or an image first.")
+def analyse(frame, auto, manual, removed, path, index, direction, restart, ground_point, receiver_click,
+            defender_click):
     kps = current_keypoints(auto, manual, removed)
     det = detectors().players.detect(frame)
-    r = analyze_frame(frame, tuple(evt.index), direction=DIRECTIONS[direction], restart=restart,
+    r = analyze_frame(frame, tuple(receiver_click), direction=DIRECTIONS[direction], restart=restart,
                       ground_point=ground_point, keypoints=kps, detections=det, detectors=detectors(),
-                      check_lines=not user_confirmed(manual, removed))
-    notes = diagnostics(r) + annotation(path, index, evt.index, direction, restart, kps)
+                      check_lines=not user_confirmed(manual, removed), defender_xy=defender_click)
+    notes = diagnostics(r) + annotation(path, index, receiver_click, direction, restart, kps, defender_click)
+    if defender_click is None and r.decision.second_last_defender_idx is not None:
+        notes += (f"\n\nBlue box = second-last defender chosen automatically. If it is wrong, choose *{MODE_DEFENDER}* "
+                  f"and click the right player.")
     return notes, to_rgb(r.frame_image), to_rgb(r.topdown_image), to_rgb(r.calibration_image)
+
+
+def on_frame_click(mode, frame, auto, manual, removed, receiver_click, defender_click, path, index, direction, restart,
+                   ground_point, evt: gr.SelectData):
+    if frame is None:
+        raise gr.Error("Load a clip or an image first.")
+    click = [float(evt.index[0]), float(evt.index[1])]
+    if mode == MODE_DEFENDER:
+        if receiver_click is None:
+            raise gr.Error(f"Click the receiver first ({MODE_RECEIVER}).")
+        defender_click = click
+    else:
+        receiver_click, defender_click = click, None  # a new receiver starts from the automatic defender
+    outputs = analyse(frame, auto, manual, removed, path, index, direction, restart, ground_point, receiver_click,
+                      defender_click)
+    return (*outputs, receiver_click, defender_click)
+
+
+def on_auto_defender(frame, auto, manual, removed, receiver_click, path, index, direction, restart, ground_point):
+    if frame is None or receiver_click is None:
+        return gr.update(), gr.update(), gr.update(), gr.update(), None
+    return (*analyse(frame, auto, manual, removed, path, index, direction, restart, ground_point, receiver_click,
+                     None), None)
 
 
 def build() -> gr.Blocks:
@@ -244,12 +272,14 @@ def build() -> gr.Blocks:
         )
         frame_state, auto_state = gr.State(None), gr.State(None)
         manual_state, removed_state = gr.State({}), gr.State([])
+        receiver_state, defender_state = gr.State(None), gr.State(None)
         with gr.Row():
             with gr.Column(scale=1):
                 video = gr.Video(label="clip", sources=["upload"])
                 still = gr.Image(label="…or a still frame", type="numpy", sources=["upload"])
                 slider = gr.Slider(label="kick frame", visible=False)
-                mode = gr.Radio([MODE_CALIBRATE, MODE_RECEIVER], value=MODE_CALIBRATE, label="step")
+                mode = gr.Radio([MODE_CALIBRATE, MODE_RECEIVER, MODE_DEFENDER], value=MODE_CALIBRATE, label="step")
+                auto_defender_btn = gr.Button("use the automatic second-last defender", size="sm")
                 confirm_btn = gr.Button("✔ landmarks look right", size="sm", variant="primary")
                 with gr.Row():
                     reset_btn = gr.Button("reset to detected landmarks", size="sm")
@@ -262,7 +292,8 @@ def build() -> gr.Blocks:
             with gr.Column(scale=2):
                 editor = gr.HTML(value={}, html_template=landmark_editor.TEMPLATE, css_template=landmark_editor.CSS,
                                  js_on_load=landmark_editor.JS)
-                frame_view = gr.Image(label="kick frame: click the receiver", type="numpy", interactive=False,
+                frame_view = gr.Image(label="kick frame: click the receiver (step 2) or the second-last defender (step 3)",
+                                      type="numpy", interactive=False,
                                       visible=False)
                 calib_status = gr.Markdown()
                 verdict = gr.Markdown()
@@ -272,7 +303,8 @@ def build() -> gr.Blocks:
         calib_view = gr.Image(label="calibration used (magenta = projected pitch lines)", type="numpy",
                               interactive=False)
 
-        loaded = [editor, frame_view, frame_state, auto_state, manual_state, removed_state, calib_status, mode]
+        loaded = [editor, frame_view, frame_state, auto_state, manual_state, removed_state, calib_status, mode,
+                  receiver_state, defender_state]
         video.change(on_video, video, [slider, *loaded])
         slider.release(on_slider, [video, slider], loaded)
         still.upload(on_still, still, loaded)
@@ -282,10 +314,18 @@ def build() -> gr.Blocks:
         confirm_btn.click(on_confirm, [frame_state, auto_state, manual_state, removed_state],
                           [editor, manual_state, removed_state, calib_status])
         mode.change(on_mode, [mode, frame_state, auto_state, manual_state, removed_state], [editor, frame_view])
+        results = [verdict, result_view, topdown_view, calib_view]
         frame_view.select(
-            on_receiver,
-            [frame_state, auto_state, manual_state, removed_state, video, slider, direction, restart, ground],
-            [verdict, result_view, topdown_view, calib_view],
+            on_frame_click,
+            [mode, frame_state, auto_state, manual_state, removed_state, receiver_state, defender_state, video, slider,
+             direction, restart, ground],
+            [*results, receiver_state, defender_state],
+        )
+        auto_defender_btn.click(
+            on_auto_defender,
+            [frame_state, auto_state, manual_state, removed_state, receiver_state, video, slider, direction, restart,
+             ground],
+            [*results, defender_state],
         )
     return demo
 

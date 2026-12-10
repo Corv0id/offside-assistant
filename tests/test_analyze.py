@@ -110,3 +110,22 @@ def test_screen_direction_follows_the_landmark_naming():
     M = H @ np.array([[-1.0, 0, 105], [0, 1, 0], [0, 0, 1]])
     assert screen_to_pitch_direction(M, shape, "screen_right") == -1
     assert screen_to_pitch_direction(M, shape, "screen_left") == 1
+
+
+@pytest.mark.slow
+def test_user_chosen_second_last_defender_overrides_the_automatic_one(detectors, frame):
+    from pipeline.analyze import analyze_frame
+
+    det = detectors.players.detect(frame)
+    receiver = players(det)[0]
+    auto = analyze_frame(frame, centre(det.boxes[receiver]), direction=-1, detectors=detectors, detections=det,
+                         n_samples=10)
+    # pick an opponent other than the automatic choice
+    other = next(i for i in auto.defender_idx.tolist() if i != auto.decision.second_last_defender_idx)
+    r = analyze_frame(frame, centre(det.boxes[receiver]), direction=-1, detectors=detectors, detections=det,
+                      n_samples=10, defender_xy=centre(det.boxes[other]))
+    assert r.decision.second_last_defender_idx == other
+    assert "second-last defender chosen by the user" in r.decision.reasons
+    depth = lambda x: 105.0 - x  # attacking towards x = 0
+    expected_line = max(depth(r.pitch_xy[other, 0]), depth(r.decision.ball_line_x_m) if r.decision.ball_line_x_m else -1)
+    assert r.decision.margin_m == pytest.approx(depth(r.pitch_xy[receiver, 0]) - expected_line, abs=1e-6)
