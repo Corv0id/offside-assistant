@@ -1,0 +1,14 @@
+[
+  {"clip": "Controversial.mp4", "expected": ["onside"], "note": "user verdict: no offside",
+   "kick_frame": null, "click": null, "direction": "auto", "restart": "open_play", "landmarks": null},
+  {"clip": "Offside Clip 1.mp4", "expected": ["offside"], "note": "user verdict: offside",
+   "kick_frame": null, "click": null, "direction": "auto", "restart": "open_play", "landmarks": null},
+  {"clip": "offside clip 2.mov", "expected": ["onside"], "note": "user verdict: no offside",
+   "kick_frame": null, "click": null, "direction": "auto", "restart": "open_play", "landmarks": null},
+  {"clip": "offside clip 3.mov", "expected": ["onside", "too_close_to_call"], "note": "user verdict: close call (most likely no offside)",
+   "kick_frame": null, "click": null, "direction": "auto", "restart": "open_play", "landmarks": null},
+  {"clip": "offside clip 4.mov", "expected": ["offside"], "note": "user verdict: offside",
+   "kick_frame": null, "click": null, "direction": "auto", "restart": "open_play", "landmarks": null},
+  {"clip": "offside clip 5.mp4", "expected": ["offside"], "note": "user verdict: offside",
+   "kick_frame": null, "click": null, "direction": "auto", "restart": "open_play", "landmarks": null}
+]
